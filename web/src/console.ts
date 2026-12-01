@@ -1,5 +1,6 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { api, openAdminEvents } from '@/api'
+import { apiVisible } from '@/apiModels'
 import { syncServerClock } from '@/elapsed'
 import { useI18n } from '@/i18n'
 import type {
@@ -23,11 +24,16 @@ const logs = shallowRef<AdminLog[]>([])
 const accounts = ref<Account[]>([])
 // accountTasks 是服务端运行中与已结束、尚未关闭的添加或重新登录账户任务
 const accountTasks = ref<AccountTask[]>([])
-const models = ref<Model[]>([])
+// catalogModels 是管理目录中的全部模型
+const catalogModels = ref<Model[]>([])
 const cooldowns = ref<Cooldown[]>([])
 // requests 是页面打开以来的请求，最近开始的在前，每次变化替换整个数组
 const requests = shallowRef<RequestSummary[]>([])
 const config = ref<ServiceConfig | null>(null)
+// models 是公开 API 中提供的模型，API 试用页与接入页只列出它们
+const models = computed(() =>
+  catalogModels.value.filter((model) => apiVisible(model, config.value)),
+)
 const update = ref<UpdateStatus | null>(null)
 const startPending = ref(false)
 const stopPending = ref(false)
@@ -116,10 +122,10 @@ async function loadAccounts(): Promise<void> {
 }
 
 async function loadModels(): Promise<void> {
-  loading.models = models.value.length === 0
+  loading.models = catalogModels.value.length === 0
   errors.models = ''
   try {
-    models.value = await api.models()
+    catalogModels.value = await api.models()
   } catch (error) {
     errors.models = errorText(error)
   } finally {
@@ -362,7 +368,7 @@ function handleAdminEvent(event: AdminEvent): void {
     return
   }
   if (event.type === 'models') {
-    models.value = event.data.models
+    catalogModels.value = event.data.models
     loading.models = false
     return
   }
@@ -393,10 +399,13 @@ function startConsole(): void {
   )
 }
 
-// stopConsole 关闭事件订阅并提交等待中的删除
+// stopConsole 关闭事件订阅、清空服务状态与账户任务以停止状态轮询，并提交等待中的删除
 function stopConsole(): void {
   eventConnection?.close()
   eventConnection = undefined
+  status.value = null
+  loading.status = true
+  accountTasks.value = []
   window.clearTimeout(logFlushTimer)
   window.clearTimeout(noticeTimer)
   notice.message = ''
@@ -412,6 +421,7 @@ export function useConsole() {
     accounts,
     accountTasks,
     visibleAccounts,
+    catalogModels,
     models,
     cooldowns,
     requests,

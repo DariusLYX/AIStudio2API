@@ -34,6 +34,7 @@ import type { IconName } from '@/icons'
 import AccountEnvironmentFields from './AccountEnvironmentFields.vue'
 import AccountModelsDialog from './AccountModelsDialog.vue'
 import AccountExits from './AccountExits.vue'
+import AutoDismissRow from './AutoDismissRow.vue'
 import CamoufoxProgressBar from './CamoufoxProgressBar.vue'
 import DetailDialog from './DetailDialog.vue'
 import DisclosureChevron from './DisclosureChevron.vue'
@@ -618,6 +619,20 @@ function beginEdit(account: Account): void {
   showEditor.value = true
 }
 
+// overlayPressed 是按下时直接落在遮罩上的遮罩元素，在对话框内按下时为 null
+let overlayPressed: EventTarget | null = null
+
+// pressOverlay 记下这次按下是否直接落在遮罩上
+function pressOverlay(event: PointerEvent): void {
+  overlayPressed = event.target === event.currentTarget ? event.currentTarget : null
+}
+
+// dismissOverlay 在按下与松开都直接落在遮罩上时执行 close，对话框内开始的拖选在遮罩上松开不关闭
+function dismissOverlay(event: MouseEvent, close: () => void): void {
+  if (overlayPressed === event.currentTarget && event.target === event.currentTarget) close()
+  overlayPressed = null
+}
+
 function closeEditor(): void {
   saveController?.abort()
   showEditor.value = false
@@ -799,7 +814,6 @@ function viewerUnavailable(): void {
 async function beginBrowserLogin(): Promise<void> {
   pendingAction.value = 'browser-login'
   try {
-    await commitDelete()
     openViewer(await api.createAccount({ ...accountEnvironment }, newViewID()))
     showBrowserLogin.value = false
   } catch (error) {
@@ -871,14 +885,6 @@ async function openChromeImport(): Promise<void> {
   pendingAction.value = 'chrome-discover'
   try {
     await commitDelete()
-    chromeTierController?.abort()
-    chromeTierController = undefined
-    probingChromeTiers.value = false
-    chromeTiers.clear()
-    chromeCheckingIDs.clear()
-    chromeTierDone.value = 0
-    chromeTierTotal.value = 0
-    resetChromeFilter()
     chromeProfiles.value = await api.chromeImportProfiles()
     selectedChromeProfiles.value = []
     showChromeImport.value = true
@@ -906,7 +912,6 @@ function closeChromeImport(): void {
 async function importChromeAccounts(): Promise<void> {
   pendingAction.value = 'chrome-import'
   try {
-    await commitDelete()
     const chosen = new Set(selectedChromeProfiles.value)
     await api.importChromeAccounts({
       accounts: chromeProfiles.value
@@ -986,7 +991,6 @@ async function discoverCookieAccounts(): Promise<void> {
   // failed 是出错时正在识别的文件名
   let failed = ''
   try {
-    await commitDelete()
     const found: CookieCandidate[] = []
     for (const [source, item] of sources.entries()) {
       failed = item.name
@@ -1099,7 +1103,6 @@ async function scanBrowsers(): Promise<void> {
   browserLookupStartedAt.value = Date.now()
   scanningBrowsers.value = true
   try {
-    await commitDelete()
     cookieBrowsers.value = await api.cookieBrowsers(accountEnvironment.proxy)
     selectedBrowsers.value = cookieBrowsers.value
       .filter(
@@ -1135,7 +1138,6 @@ function switchToCookiePaste(): void {
 async function importBrowserAccounts(): Promise<void> {
   pendingAction.value = 'browser-import'
   try {
-    await commitDelete()
     const chosen = new Set(selectedBrowsers.value)
     await api.importCookieAccounts({
       items: cookieBrowsers.value
@@ -1210,7 +1212,6 @@ async function importCookieAccounts(): Promise<void> {
   }
   pendingAction.value = 'cookie-import'
   try {
-    await commitDelete()
     const sources = cookieSources()
     const chosen = new Set(selectedCookieUsers.value)
     await api.importCookieAccounts({
@@ -1302,7 +1303,6 @@ async function changeState(account: Account, state: 'ready' | 'disabled'): Promi
 async function loginAccount(account: Account): Promise<void> {
   pendingAction.value = `login:${account.id}`
   try {
-    await commitDelete()
     openViewer(await api.loginAccount(account.id, newViewID()))
   } catch (error) {
     actionError(error)
@@ -1315,7 +1315,6 @@ async function loginAccount(account: Account): Promise<void> {
 async function verifyAccount(account: Account): Promise<void> {
   pendingAction.value = `verify:${account.id}`
   try {
-    await commitDelete()
     openViewer(await api.verifyAccount(account.id, newViewID()))
   } catch (error) {
     actionError(error)
@@ -1496,10 +1495,16 @@ watch(
     >
       <ul
         v-if="listedTasks.length > 0"
-        class="mb-3 divide-y divide-line/60 rounded-lg border border-line bg-panel"
+        class="mb-3 max-h-60 shrink-0 divide-y divide-line/60 overflow-y-auto rounded-lg border border-line bg-panel"
         :aria-label="t('accounts.tasks')"
       >
-        <li v-for="task in listedTasks" :key="task.id" class="px-4 py-2.5">
+        <AutoDismissRow
+          v-for="task in listedTasks"
+          :key="task.id"
+          class="px-4 py-2.5"
+          :active="task.state === 'done' && task.items.every((item) => item.state === 'done')"
+          @dismiss="dismissTask(task)"
+        >
           <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
             <div class="flex min-w-0 flex-1 basis-64 items-center gap-2.5">
               <UiIcon
@@ -1514,9 +1519,11 @@ watch(
                 class="shrink-0"
                 :class="task.state === 'failed' ? 'text-red-400' : 'text-gray-400'"
               />
-              <span class="shrink-0 text-sm font-medium text-white">{{
-                t(taskTitles[task.kind])
-              }}</span>
+              <span
+                v-tooltip.overflow="t(taskTitles[task.kind])"
+                class="min-w-0 truncate text-sm font-medium text-white"
+                >{{ t(taskTitles[task.kind]) }}</span
+              >
               <span v-if="task.items.length > 1" class="shrink-0 text-xs text-gray-500 tabular-nums"
                 >{{ taskFinished(task) }}/{{ task.items.length }}</span
               >
@@ -1660,7 +1667,7 @@ watch(
               </button>
             </li>
           </ul>
-        </li>
+        </AutoDismissRow>
       </ul>
       <div class="mb-3 flex flex-wrap items-center gap-2">
         <input
@@ -2161,7 +2168,12 @@ watch(
       />
 
       <Teleport to="body">
-        <div v-if="showEditor" class="modal-overlay" @click.self="closeEditor">
+        <div
+          v-if="showEditor"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeEditor)"
+        >
           <form
             class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="saveAccount"
@@ -2169,6 +2181,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.editTitle') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white"
                 type="button"
                 :aria-label="t('common.close')"
@@ -2228,7 +2241,12 @@ watch(
           </form>
         </div>
 
-        <div v-if="showBrowserLogin" class="modal-overlay" @click.self="closeBrowserLogin">
+        <div
+          v-if="showBrowserLogin"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeBrowserLogin)"
+        >
           <form
             class="mx-4 w-full max-w-md rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="beginBrowserLogin"
@@ -2236,6 +2254,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.browserLogin') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'browser-login'"
@@ -2269,7 +2288,12 @@ watch(
           </form>
         </div>
 
-        <div v-if="showChromeImport" class="modal-overlay" @click.self="closeChromeImport">
+        <div
+          v-if="showChromeImport"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeChromeImport)"
+        >
           <form
             class="mx-4 flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="importChromeAccounts"
@@ -2277,6 +2301,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.chromeTitle') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'chrome-import'"
@@ -2434,7 +2459,12 @@ watch(
           </form>
         </div>
 
-        <div v-if="showCookieImport" class="modal-overlay" @click.self="closeCookieImport">
+        <div
+          v-if="showCookieImport"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeCookieImport)"
+        >
           <form
             class="mx-4 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="importCookieAccounts"
@@ -2442,6 +2472,7 @@ watch(
             <div class="mb-4 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.pasteCookie') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'cookie-import'"
@@ -2671,7 +2702,12 @@ watch(
             </div>
           </form>
         </div>
-        <div v-if="showBrowserImport" class="modal-overlay" @click.self="closeBrowserImport">
+        <div
+          v-if="showBrowserImport"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closeBrowserImport)"
+        >
           <form
             class="mx-4 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-6 shadow-xl"
             @submit.prevent="importBrowserAccounts"
@@ -2679,6 +2715,7 @@ watch(
             <div class="mb-2 flex items-center justify-between">
               <h3 class="text-lg font-bold text-white">{{ t('accounts.readBrowser') }}</h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white disabled:opacity-50"
                 type="button"
                 :disabled="pendingAction === 'browser-import'"
@@ -2877,7 +2914,12 @@ watch(
             </div>
           </form>
         </div>
-        <div v-if="pairing" class="modal-overlay" @click.self="closePairing">
+        <div
+          v-if="pairing"
+          class="modal-overlay"
+          @pointerdown="pressOverlay"
+          @click="dismissOverlay($event, closePairing)"
+        >
           <div
             class="mx-4 w-full max-w-lg rounded-lg border border-line bg-panel p-6 shadow-xl"
             role="dialog"
@@ -2889,6 +2931,7 @@ watch(
                 {{ t('accounts.remoteAdd') }}
               </h3>
               <button
+                v-tooltip="t('common.close')"
                 class="rounded p-1 text-gray-500 hover:bg-line hover:text-white"
                 type="button"
                 :aria-label="t('common.close')"

@@ -65,6 +65,8 @@ type Worker struct {
 	tabs map[string]*tabUse
 	// chats 是可运行界面对话的标签页，第一个是当前页面所在的标签页
 	chats []*chatTab
+	// readyPages 是当前未重置的可立即接收请求的界面对话标签页数，供选号路径无锁读取
+	readyPages atomic.Int32
 	// chatsChanged 在界面对话标签页空出或新开结束时关闭
 	chatsChanged chan struct{}
 	// chatOpening 表示正在后台新开界面对话标签页，chatOpenErr 是最近一次新开失败的原因
@@ -400,10 +402,11 @@ func (worker *Worker) chromeEvaluate(ctx context.Context, expression string) (ma
 	return nil, errors.New("Camoufox BiDi 没有浏览器主窗口")
 }
 
-// selectTabExpression 选中 WebDriver BiDi context 为 %q 的标签页
+// selectTabExpression 选中 WebDriver BiDi context 为 %q 的标签页并确保其图层绘制处于开启状态
 const selectTabExpression = `(() => {
   const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
   gBrowser.selectedTab = gBrowser.getTabForBrowser(NavigableManager.getBrowsingContextById(%q).embedderElement);
+  if (gBrowser.selectedBrowser) gBrowser.selectedBrowser.renderLayers = true;
 })()`
 
 // createTab 在后台新建标签页，返回其 context
@@ -456,7 +459,7 @@ func (worker *Worker) lockInputWithin(ctx context.Context, limit time.Duration) 
 
 // selectTab 经浏览器界面层选中标签页并记为选中；调用方持有 inputMu
 func (worker *Worker) selectTab(ctx context.Context, contextID string) error {
-	if _, err := worker.chromeEvaluate(ctx, fmt.Sprintf(selectTabExpression, contextID)); err != nil {
+	if _, err := worker.evaluateChrome(ctx, fmt.Sprintf(selectTabExpression, contextID)); err != nil {
 		return fmt.Errorf("选中新标签页: %w", err)
 	}
 	worker.mu.Lock()
@@ -495,6 +498,7 @@ func (worker *Worker) abort() error {
 		return nil
 	}
 	worker.closed = true
+	worker.syncReadyPages()
 	connection := worker.connection
 	process := worker.process
 	worker.mu.Unlock()
@@ -514,7 +518,7 @@ func (worker *Worker) PageCatalog() PageCatalog {
 	return worker.pageCatalog
 }
 
-// Reload 像官网用户一样在当前标签页中按官网冷启动重新载入页面，载入期间界面对话不取用该标签页；若有进行中的请求或已扩出多个标签页，改在新标签页中载入并切换过去，全部旧标签页在空闲或最后一个请求结束后关闭
+// Reload 在新标签页中按官网冷启动重新载入页面，载入成功后切换过去并关闭空闲旧标签页，有进行中请求的旧标签页在其请求结束后关闭；载入失败时关闭新标签页并保留原页面
 func (worker *Worker) Reload(ctx context.Context) error {
 	worker.mu.Lock()
 	if worker.closed {
@@ -531,41 +535,25 @@ func (worker *Worker) Reload(ctx context.Context) error {
 		return err
 	}
 	defer unboost()
-	worker.mu.Lock()
-	contextID := worker.contextID
-	needNewTab := len(worker.tabs) > 0 || len(worker.chats) > 1
-	if !needNewTab && len(worker.chats) > 0 {
-		reloading := worker.chats[0]
-		reloading.busy, reloading.resetting = true, true
-		defer func() {
-			worker.mu.Lock()
-			reloading.busy, reloading.resetting = false, false
-			worker.notifyChats()
-			worker.mu.Unlock()
-		}()
-	}
-	worker.mu.Unlock()
-	if needNewTab {
-		opened, err := worker.openTab(ctx)
-		if err != nil {
-			return err
-		}
-		contextID = opened
-	}
-	loaded, err := worker.openPage(ctx, options, contextID)
-	if err == nil && !needNewTab {
-		worker.mu.Lock()
-		selected := worker.selected
-		worker.mu.Unlock()
-		if selected != "" && selected != contextID {
-			err = worker.selectTab(ctx, contextID)
-		}
-	}
-	if err != nil && needNewTab {
-		return errors.Join(err, worker.closeTab(contextID))
-	}
+	contextID, err := worker.openTab(ctx)
 	if err != nil {
 		return err
+	}
+	loaded, err := worker.openPage(ctx, options, contextID)
+	if err != nil {
+		worker.mu.Lock()
+		previous := worker.contextID
+		if worker.selected == contextID {
+			worker.selected = ""
+		}
+		worker.mu.Unlock()
+		closeErr := worker.closeTab(contextID)
+		if closeErr == nil && previous != "" {
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = worker.selectTab(restoreCtx, previous)
+			cancel()
+		}
+		return errors.Join(err, closeErr)
 	}
 	return worker.switchTab(contextID, loaded)
 }
@@ -578,6 +566,7 @@ func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 	worker.reloads++
 	worker.contextID, worker.page, worker.state, worker.pageCatalog = contextID, loaded.page, loaded.state, loaded.catalog
 	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page}}
+	worker.syncReadyPages()
 	if previous != contextID || worker.selected == "" {
 		worker.selected = contextID
 	}
@@ -751,6 +740,7 @@ func (worker *Worker) Close() error {
 	}
 	worker.mu.Lock()
 	worker.closed = true
+	worker.syncReadyPages()
 	worker.mu.Unlock()
 	return nil
 }
@@ -769,6 +759,7 @@ func (worker *Worker) Retire() {
 		return
 	}
 	worker.closed = true
+	worker.syncReadyPages()
 	worker.mu.Unlock()
 	directory := worker.options.CacheDirectory
 	if directory != "" {
@@ -882,7 +873,22 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	}
 	worker.page, worker.state, worker.pageCatalog = loaded.page, loaded.state, loaded.catalog
 	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page}}, contextID
+	worker.syncReadyPages()
 	return nil
+}
+
+// syncReadyPages 按当前界面对话标签页数更新 readyPages，调用方持有 mu
+func (worker *Worker) syncReadyPages() {
+	if worker.closed {
+		worker.readyPages.Store(0)
+		return
+	}
+	worker.readyPages.Store(int32(len(worker.chats)))
+}
+
+// ReadyPages 返回当前可立即接收请求的界面对话标签页数
+func (worker *Worker) ReadyPages() int {
+	return int(worker.readyPages.Load())
 }
 
 // loadedPage 是一次官网页面载入取得的 WAA 页面对象、页面状态与目录 RPC 响应

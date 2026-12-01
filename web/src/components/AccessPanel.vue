@@ -14,6 +14,7 @@ import {
 } from '@/access/endpoints'
 import { maskKey, splitKeys } from '@/apikey'
 import { useI18n, type TranslationKey } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import type { IconName } from '@/icons'
 import { formatLogNumber } from '@/logs'
 import { defaultChatModel } from '@/playground/catalog'
@@ -75,7 +76,7 @@ const section = useQueryParam<SectionID>(
 const current = computed(() => sections.find((item) => item.id === section.value)!)
 
 // keys 是生效中的 API key，多个 key 用逗号分隔
-const keys = computed(() => splitKeys(props.config?.active_proxy_api_key ?? ''))
+const keys = computed(() => splitKeys(props.config?.proxy_api_key ?? ''))
 const keyIndex = ref(0)
 const keyShown = ref(false)
 watch(keys, (list) => {
@@ -209,7 +210,7 @@ async function runTest(): Promise<void> {
             .content ?? ''
         return text.trim() === ''
           ? t('access.testEmptyReply')
-          : t('access.testReply').replace('{text}', text.trim().slice(0, 200))
+          : t('access.testReply').replace('{text}', truncateCodePoints(text.trim(), 200))
       },
     )
   testing.value = false

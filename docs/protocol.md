@@ -478,7 +478,7 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 84 | `transcription_smart` | 85 | `speech_metadata` |
 | 46 | `speech_translation` | 48 | `code_assistant` |
 
-每个主能力码都保留为 `capability_code_<N>`，同时为上表中的已知码增加语义键；次能力码保留为 `secondary_capability_code_<N>`；field 82 中默认开启的码保留为 `default_capability_code_<N>`；有 field 79 的模型带 `interactions_api`，其中经后台任务生成的模型另带 `interaction_task`。
+每个主能力码都保留为 `capability_code_<N>`，同时为上表中的已知码增加语义键；次能力码保留为 `secondary_capability_code_<N>`；field 82 中默认开启的码保留为 `default_capability_code_<N>`；field 79 的 kind 为 `1`（agent）或 `2`（模型）时带 `interactions_api`，按官网 `_.Ol`、`_.Pl`、`Rl`、`_.Sl` 换算为 `interaction_agent` / `interaction_model` 与 `interaction_stream`（非后台） / `interaction_task`（后台），其余未知 kind 走 `GenerateContent`。
 
 图片与视频选项使用枚举码：
 
@@ -708,9 +708,11 @@ generation config 字段：
 
 生成与计数请求的模型名可以带思考后缀 `<模型 ID>(<值>)`，例如 `gemini-4-argon(low)`、`gemini-2.5-pro(16384)`。值不区分大小写：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max` 作为思考强度，非负整数作为思考预算，`auto` 与 `-1` 使用模型默认思考设置；后缀覆盖请求体中的思考强度与预算，去掉后缀的模型 ID 用于调度、请求日志与用量统计。其他值返回 400。Claude Code 1M 上下文模式加在模型名末尾的 `[1m]`（不区分大小写）在完整模型名不是 `MODEL_MAPPING` 别名时去掉，例如 `gemini-4-argon(low)[1m]` 按 `gemini-4-argon(low)` 处理。
 
-能力码 48 的模型在目录中另有 `<模型 ID>-build` 条目，经 Build 写代码助手生成，思考后缀写在 `-build` 之后，例如 `gemini-3.8-flash-build(low)`；条目定义、请求与流格式见 [Build 通道](build.md)。
+能力码 48 的模型在目录中另有 `<模型 ID>-build` 条目，经 Build 写代码助手生成，思考后缀写在 `-build` 之后，例如 `gemini-3.8-flash-build(low)`；`BUILD_CHAT_MODELS` 为 `true` 时公开；条目定义、请求与流格式见 [Build 通道](build.md)。
 
 模型名等于 `MODEL_MAPPING` 中的别名（可带 `models/` 前缀）时，生成、计数、embedding、Live、视频与转录请求先换成映射的模型名，再解析思考后缀，映射目标可以带后缀，例如 `fast:gemini-4-argon(low)`；别名本身带后缀时以该后缀替换目标自带的后缀，例如 `fast(high)` 按 `gemini-4-argon(high)` 处理。同一别名写了多次时以第一项为准，映射只替换一次。`/v1/models` 与 `/v1beta/models` 在目录之后列出目标在目录中的别名，字段取自目标模型；与目录 ID 同名的别名替换该条目。
+
+`HIDE_MODELS` 列出的模型不出现在 `/v1/models` 与 `/v1beta/models`，目标为这些模型的别名同样不列出；生成、计数、embedding、Live、视频与转录请求的模型名换成映射目标并去掉思考后缀与 `models/` 前缀后命中隐藏模型时返回 404 `Model <模型> is hidden in settings`；`-build` 模型在 `BUILD_CHAT_MODELS` 关闭时同样不列出，请求返回 404 `Build chat model <模型> is turned off in settings`。
 
 response modalities：
 
@@ -1317,7 +1319,7 @@ MIME 与内容：
 | TTS | modalities `[3]`，speech config | Part field 3 音频 chunk |
 | Lyria | modalities `[3]` | Part field 3 音频 chunk |
 
-单声音 speech config 为 `[[[voiceName]]]`。TTS 模型的请求没有设置声音时使用官网默认声音 `Zephyr`。多说话人 speech config 为 `[null,null,[null,[[speaker,[[voiceName]]],...],mode?]]`，mode `1` 为 `VERBATIM`、`2` 为 `CONVERSATIONAL`。
+单声音 speech config 为 `[[[voiceName]]]`，VoiceConfig field 5 为 Gemini API 已存声音 `voice_...` 或声音复刻密钥 `voicekey_...`，写法为 `[[null,null,null,null,"voice_..."]]`。TTS 模型的请求没有设置声音时使用官网默认声音 `Zephyr`。多说话人 speech config 为 `[null,null,[null,[[speaker,[[voiceName]]],...],mode?]]`，mode `1` 为 `VERBATIM`、`2` 为 `CONVERSATIONAL`。
 
 文本 Part field 41 为 SpeechMetadata `[speaker?, style?]`；能力码 85 的 TTS 模型要求多说话人请求的每个文本 Part 带 speaker，且台词不写 `## Transcript:`。相邻且 MIME 相同的音频 Part 按到达顺序拼接。图片宽高比、图片分辨率与 TTS voice 必须来自当前模型能力选项。
 
@@ -1421,46 +1423,54 @@ Interaction 请求的内容转换：
 
 ### 后台 Interaction 任务
 
-模型目录 field 79 为后台任务的模型（`deep-research-preview-04-2026`、`deep-research-max-preview-04-2026`、`antigravity-preview-09-2026`）经两个 RPC 生成：`CreateInteraction` 创建任务，`GetInteractionStream` 按 interaction ID 读取任务的增量与终态。
+模型目录 field 79 的 kind 为 `1`（agent，如 `deep-research-preview-04-2026`、`deep-research-max-preview-04-2026`、`antigravity-preview-09-2026`）或 `2`（模型，如被迁移账户的 `gemini-4-*`）且 background 为真时，经两个 RPC 生成：`CreateInteraction` 创建任务，`GetInteractionStream` 按 interaction ID 读取任务的增量与终态。`GENERATE_CONTENT_ACCOUNTS` 列出的账户上，kind 为 `2` 的后台模型改经 `GenerateContent` 生成。
 
-两个 RPC 的 WAA proof 都位于 field 5，`CreateInteraction` 的 binding 为发送的全部文本以空格连接，`GetInteractionStream` 的 binding 为 interaction ID：
+两个 RPC 的 WAA proof 都位于 field 5，`CreateInteraction` 的 binding 为发送的 user/model 文本与内联图片 Base64 按内容顺序以空格连接（工具步骤不参与 binding），`GetInteractionStream` 的 binding 为 interaction ID：
 
 ```json
 [null, 1, 1, <INTERACTION>, "<WAA_PROOF>", 1]
-["<INTERACTION_ID>", 1, null, null, "<WAA_PROOF>", 1, "models/<AGENT>"]
+["<INTERACTION_ID>", 1, null, null, "<WAA_PROOF>", 1, "models/<MODEL_OR_AGENT>"]
 ```
 
 | interaction 索引 | 内容 |
 | ---: | --- |
 | 6 | system instruction |
 | 7 | 工具列表，见下文 |
+| 13 | `responseModalities`（模型目标且请求设置时） |
+| 15 | `responseMimeType`（模型目标且请求设置时） |
 | 16 | 续接的上一轮 interaction ID |
-| 18 | agent 目标，见下文 |
-| 22 | 远程环境：field 1 源 `[[<类型>,"<源>","<目标>","<内容>","<编码>"]...]`（类型 gcs `2`、inline `3`、repository `4`），field 2 出站白名单 `[[["<域名>",[["<头>","<值>"]...],"<凭据>"]...]]`（有凭据时只发凭据），field 3 禁止出站 `1`，field 4 要更新的已有环境 ID；Antigravity 未设置环境时为 `[null,null,1]` |
-| 23 | 只引用已有环境、不带源与网络设置时的环境 ID |
-| 26 | 与 Omni Interaction 相同的 step 列表，见下文 |
+| 17 | 模型目标（kind `2`）：`["models/<MODEL_ID>", <GENERATION_CONFIG>]`，保留 `models/` 前缀；配置按模型能力码发送 temperature（idx 0，码 `62`）、topP（idx 1，码 `23`）、seed（idx 2）、thinkingLevel（idx 5，MINIMAL=`1`、LOW=`2`、MEDIUM=`3`、HIGH=`4`、EXTRA_HIGH=`5`）、thinkingSummaries（idx 6=`1`）、maxOutputTokens（idx 7）、imageConfig（idx 12），仅视频输出聊天模型（`secondary_capability_code_14 && chat_model`）发送 videoTask（idx 24）与 interaction field 54 |
+| 18 | agent 目标（kind `1`），见下文 |
+| 22 | 远程环境（agent）：field 1 源 `[[<类型>,"<源>","<目标>","<内容>","<编码>"]...]`（类型 gcs `2`、inline `3`、repository `4`），field 2 出站白名单 `[[["<域名>",[["<头>","<值>"]...],"<凭据>"]...]]`（有凭据时只发凭据），field 3 禁止出站 `1`，field 4 要更新的已有环境 ID；Antigravity 未设置环境时为 `[null,null,1]` |
+| 23 | 只引用已有环境、不带源与网络设置时的环境 ID（agent） |
+| 26 | step 列表，见下文 |
 
-agent 目标的 field 1 为 agent 名称。Deep Research 为 `["<AGENT>", null, [<思考摘要>, <可视化>, <协作规划>]]`：思考摘要 `1` 为 auto、`2` 为 none，可视化 `2` 为 auto、`1` 为 off，协作规划开启时为 `true`、关闭时省略，默认 `[1,2]`。
+模型目标（kind `2`）的 step 列表在无 `previous_interaction_id` 时保留完整 user、model 与原生工具（field 4 `tool_call`、field 5 `tool_result`）多轮历史，带思考签名的函数调用 step 之前为 field 3 思考 step `[null,null,["<签名>"]]`，每轮第一个调用没有签名时签名为 `skip_thought_signature_validator`（上游拒绝不带签名的函数调用历史），图片内联发送，适用首字超时与备用请求，并在混合账户池中写入轮次缓存以与未迁移账户的 `GenerateContent` 接续思考签名。
+
+agent 目标（kind `1`）的 field 1 为 agent 名称（不含 `models/` 前缀）。Deep Research 为 `["<AGENT>", null, [<思考摘要>, <可视化>, <协作规划>]]`：思考摘要 `1` 为 auto、`2` 为 none，可视化 `2` 为 auto、`1` 为 off，协作规划开启时为 `true`、关闭时省略，默认 `[1,2]`。
 
 field 79 InteractionConfig 的 field 6 给出默认模型的 agent（Antigravity）为 `["<AGENT>"]`，指定模型或 token 上限时 field 12 为 `["<MODEL>",null,null,null,null,null,<MAX_TOTAL_TOKENS>]`。公开 Interactions 的 `agent_config` 按官方取值写入这些位置。
 
 工具列表依次为代码执行 `[null,[]]`、函数声明 `[["<NAME>","<DESCRIPTION>",<PARAMETERS>]]`（参数为 `google.protobuf.Value`）、Google 搜索 `[null,null,null,null,null,[]]` 与 URL 上下文 `[null,null,[]]`：
 
-- Interactions 请求带 `tools` 时只用列出的工具，空列表时省略索引 7
-- 其他请求与不带 `tools` 的 Interactions 请求，在模型目录 field 82 默认开启的代码执行（9）、Google 搜索（12）与 URL 上下文（13）之上加入请求的工具；Deep Research 默认为搜索与 URL 上下文，Antigravity 另有代码执行
+- 模型目标只在请求声明工具且 `tool_choice` 不为 `none` 时发送对应工具
+- agent 目标：Interactions 请求带 `tools` 时只用列出的工具，空列表时省略索引 7；其余请求在目录 field 82 默认开启的代码执行（9）、Google 搜索（12）与 URL 上下文（13）之上加入请求的工具；Deep Research 默认为搜索与 URL 上下文，Antigravity 另有代码执行
 - 没有任何工具时省略索引 7
 - MCP 服务器、File Search、Computer Use 与其他 Google 工具在发送前返回 `400 INVALID_ARGUMENT`
 
-step 列表只包含用户内容：历史中的模型轮、服务端工具步骤、代码执行与函数调用不发送，其中的附件也不上传，相邻的用户内容合并为一个 step。公开 Interactions 以 `previous_interaction_id` 续接同一 agent 的后台任务时，索引 16 为该任务的 interaction ID，step 列表只有本次输入，请求固定使用创建该任务的账户。
+agent 目标的 step 列表只包含用户内容：历史中的模型轮、服务端工具步骤、代码执行与函数调用不发送，其中的附件也不上传，相邻的用户内容合并为一个 step。公开 Interactions 以 `previous_interaction_id` 续接同一 agent 的后台任务时，索引 16 为该任务的 interaction ID，step 列表只有本次输入，请求固定使用创建该任务的账户。
 
-`CreateInteraction` 响应索引 0 为 interaction ID。`GetInteractionStream` 的事件格式与 Omni Interaction 相同，content delta 另有两项：
+`CreateInteraction` 响应索引 0 为 interaction ID。`GetInteractionStream` 除事件索引 10 的 content delta 文本（field 1）、媒体（field 2–5）、思考摘要（field 6）与引用（field 10）外，同时解码以下事件与终态：
 
-| content delta | 内容 | 映射 |
+| 事件 / 字段 | 内容 | 映射 |
 | --- | --- | --- |
-| field 2 | 图片 `[1,"<BASE64 PNG>"]` | `image/png` 媒体 |
-| field 10 | 引用 `[[[<START>,<END>,null,["<URL>"]]...]]`，起止为正文中引用标记的字符位置 | citation 事件 |
+| event 索引 9（`step_start`）与 11（`step_end`） | 步骤类型（user/model/thought/tool_call/tool_result）与工具元信息 | 跟踪步骤状态并在 `step_end` 提交函数调用或服务端工具调用 |
+| content delta field 7 | 思考签名 `["<BASE64>"]` | `EventThoughtSignature`（紧随函数调用时附带在调用上） |
+| content delta field 11–14 | 函数参数 JSON 增量、代码执行/搜索/URL 上下文/MCP 服务端工具调用与结果 | `EventToolCall`、`EventExecutableCode`、`EventCodeExecutionResult`、`EventServerToolCall`、`EventServerToolResponse`、`EventGrounding` |
+| 最终 interaction 状态 `2` / `3` | `requires_action` / `completed` | 输出用量（若有）与 `stop` 终态 |
+| 最终 interaction 状态 `6` | `incomplete`（输出长度截断） | 输出用量（若有）与 `max_tokens` 终态 |
+| 最终 interaction 状态 `4` / `5` | `failed`（读取 field 28 错误列表）/ `cancelled` | 502 `RPCError` |
 
-- 最终 interaction 不含 usage，状态 `3` 产生 `stop` 终态
 - 调用方在终态前断开时，服务以 `["interactions/<INTERACTION_ID>"]` 发送 `CancelInteraction` 停止上游任务；取消在后台以同一账户发送，调用方释放账户租约后取得请求槽位，期限 1 分钟
 
 ### Build 代理
@@ -1637,6 +1647,7 @@ setup 与每个后续客户端 wire 都在发送前把 fresh WAA proof 写入外
 | 实时 WebSocket | `GET /v1/live`、`GET /v1/robotics/stream` |
 | Gemini Interactions | `POST /v1beta/interactions`、`GET /v1beta/interactions/{id}`、`DELETE /v1beta/interactions/{id}`、`POST /v1beta/interactions/{id}/cancel`，`/v1` 前缀相同 |
 | Gemini 文件 | `POST /upload/v1beta/files`、`GET /v1beta/files`、`GET /v1beta/files/{id}`、`DELETE /v1beta/files/{id}` |
+| Gemini 声音 | `GET /v1beta/voices`、`POST /v1beta/voices`、`GET /v1beta/voices/{id}`、`DELETE /v1beta/voices/{id}` |
 
 动态路由的注册形状如下，端点表中的 `{id}` 表示对应资源标识：
 
@@ -1854,13 +1865,14 @@ GET/DELETE /v1beta/files/{file}
 | `from`、`to` | 必填，RFC 3339 时间 |
 | `tz` | IANA 时区，默认 UTC |
 | `bucket` | 分桶秒数 `60`、`300`、`900`、`3600`、`86400`，或 `auto` |
-| `model`、`account`、`channel`、`protocol`、`state` | 维度筛选，逗号分隔多个取值 |
+| `model`、`account`、`channel`、`protocol`、`state`、`api_key` | 维度筛选，逗号分隔多个取值 |
 | `stack` | `series` 的堆叠维度，默认 `model` |
 
 - 统计区间为 `[from, to)`，长度不超过 93 天，分桶数不超过 1500
 - `tz` 决定按天分桶的自然日与分钟、小时分桶的对齐
 - 同一维度的多个取值为或，不同维度之间为且
-- `stack` 取上述五个筛选维度之一
+- `stack` 取上述六个筛选维度之一
+- `api_key` 的取值是请求所用 API key 的标识：`••••` 加 key 的末 4 个字符，不足 8 个字符的 key 只显示后一半；末几位相同的 key 记为同一个标识；没有配置 key 时为空
 
 `auto` 按范围长度选择粒度：
 
@@ -1875,7 +1887,7 @@ GET/DELETE /v1beta/files/{file}
 - `previous` 是紧邻 `from` 之前的等长周期；`recent` 统计最近 5 分钟
 - `succeeded` 包含 `completed`、`tool_calls`、`limited` 与 `blocked`；`rate_limited` 是 HTTP 429 的失败数
 - `duration` 与 `first_event` 只统计成功请求，分位数相对误差约 0.5%
-- `groups` 按 `model`、`account`、`channel`、`protocol`、`state` 与 HTTP 状态码 `status` 列出全部取值；`series` 取请求数前 8 的取值，其余合并为 `other: true` 的一组
+- `groups` 按 `model`、`account`、`channel`、`protocol`、`state`、`api_key` 与 HTTP 状态码 `status` 列出全部取值；`series` 取请求数前 8 的取值，其余合并为 `other: true` 的一组
 - `options` 列出范围内出现过的维度取值，不受筛选影响
 - `latest_at` 是账本中最新一条记录的完成时间
 
@@ -1888,6 +1900,7 @@ GET/DELETE /v1beta/files/{file}
 - 按提示长度分档的模型按每个请求的输入 token 选档
 - 单价表只含文本生成模型，图片、音频、视频、语音与嵌入模型计为 0
 - `unpriced_models` 按名称列出范围内有 token 但没有单价的模型
+- `api_key_cost` 按 `api_key` 取值列出 `cost` 的拆分
 
 `GET /api/usage/pairs` 接受同样的 `from`、`to` 与维度筛选，返回范围内账户与模型的组合，按请求数降序、账户与模型升序排列，管理页的用量排名展开一行时以该行取值作为筛选读取。
 
@@ -1917,7 +1930,7 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 - `AccountCreateInput` 启动隔离 Camoufox 登录，邮箱由 AI Studio 页面读取
 - `ChromeImportInput.accounts` 可一次选择多个账号，每个账号作为账户任务中的一项单独导入
 - `CookieImportInput.cookies` 与 `CookieAccountsInput` 每项的 `cookies` 接受 Cookie 扩展导出的 storage state 或 Cookie 数组 JSON、Netscape cookies.txt 和一行 Cookie 请求头，只保留 google.com 及其子域的 Cookie，导入账户的 `label` 为账户邮箱
-- `CookieAccountsInput` 每项的 `cdp` 非空时，改从该远程调试地址读取浏览器的全部未分区 Cookie
+- `CookieAccountsInput` 每项的 `cdp` 非空时，从该远程调试地址读取浏览器的 Cookie：Chromium 走 CDP `Storage.getCookies` 读取未分区 Cookie，Firefox 内核走 WebDriver BiDi `session.new` 与 `storage.getCookies`（默认用户上下文与 `https://aistudio.google.com` 的 `storageKey` 分区，同键保留先出现的未分区项）；同一次导入任务内对同一调试地址只读取一次
 - `AccountCreateInput`、`ChromeImportInput`、`CookieAccountsInput` 与 `AccountStateInput` 的 `locale`、`timezone` 为空时按账户出口的地理位置填写；`GET /api/accounts/exits` 对各账户出口代理各查询一次公网 IP 与地理位置
 - `AccountInput.label` 必须与不可变的 Google 邮箱 ID 一致，`locale` 与 `timezone` 必须非空；`proxy` 使用 HTTP、HTTPS 或 SOCKS5 origin，可带 `user:password@`，不含 path、query 或 fragment
 
@@ -1944,25 +1957,28 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 
 | 字段 | 读写与生效时机 |
 | --- | --- |
-| `auth_states`、`proxy`、`init_timeout`、`request_timeout` | 保存值；下一次启动生成服务时使用 |
-| `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency`、`max_account_switches` | 保存值；保存后立即作用于当前生成服务 |
-| `model_mapping`、`search_model_aliases`、`google_search`、`media_output`、`media_base_url` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
-| `build_native_nonstream` | 保存值；下一次启动生成服务时决定非流式请求是否优先选择 Build |
+| `auth_states`、`waa_backend` | 保存值；重启生成服务后生效（生成服务运行中保存时返回 `service_restart_required: true` 与 `active_requests`，可经 `POST /api/control/restart` 一键重启） |
+| `proxy`、`init_timeout`、`request_timeout`、`upstream_channels`、`discover_hidden_models` | 保存值；保存后立即作用于下一次请求与新启动的 Worker，不中断进行中的请求（修改 `proxy` 时后台排空换绑受影响账户的 Worker） |
+| `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency`、`max_account_switches`、`account_switch_interval`、`max_quota_switches` | 保存值；保存后立即作用于当前生成服务 |
+| `model_mapping`、`search_model_aliases`、`google_search`、`media_output`、`media_base_url`、`continuation_rewrite`、`continuation_prompt`、`strip_thought_signatures` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
+| `build_native_nonstream`、`youtube_links` | 保存值；保存后作用于新请求，进行中的请求沿用开始时的值 |
 | `nonstream_keepalive`、`fake_stream` | 保存值；保存后决定新的非流式请求是否保活、新的流式请求是否按非流式生成 |
-| `youtube_links` | 保存值；下一次启动生成服务时决定是否把用户消息文本中的 YouTube 链接作为视频外部媒体发送 |
-| `first_event_hedge` | 保存值；`off`、`auto` 或正整数秒，下一次启动生成服务时决定原请求等待首字多久后发起备用请求 |
-| `auto_start` | 保存值；下一管理进程就绪后是否自动启动生成服务 |
-| `hide_dock_icon` | 保存值；macOS 桌面版是否只在菜单栏显示图标 |
+| `first_event_hedge`、`first_event_hedge_models`、`first_event_timeout` | 保存值；保存后作用于新请求 |
+| `auto_start` | 保存值；下次启动程序时是否自动启动生成服务（不触发重启标记） |
+| `hide_dock_icon` | 保存值；macOS 桌面版是否只在菜单栏显示图标，保存后立即生效 |
 | `request_body_log` | 保存值；保存后立即决定是否保存请求与响应正文 |
-| `admin_auth_enabled`、`admin_username` | 保存值；下一管理进程使用 |
-| `admin_password` | 只写；省略时保留现值，下一管理进程使用 |
+| `admin_auth_enabled`、`admin_username` | 保存值；保存后立即生效（非回环访问禁止关闭管理登录） |
+| `admin_password` | 只写；省略时保留现值，保存后立即生效并为当前请求签发新会话 Cookie |
 | `admin_password_set` | response-only；是否已保存管理密码 |
-| `listen_addr`、`proxy_api_key` | 保存值；下一管理进程使用 |
-| `active_listen_addr`、`active_proxy_api_key` | response-only；当前管理进程固定值 |
-| `management_restart_required` | response-only；保存的监听地址、API key 或管理凭据与当前管理进程不同 |
-| `service_restart_required` | response-only；保存的生成服务配置与当前生成服务实例不同 |
+| `proxy_api_key` | 保存值；保存后立即作用于新请求 |
+| `listen_addr`、`preview_listen_addr` | 保存值；重启管理进程后生效 |
+| `active_listen_addr`、`active_preview_listen_addr` | response-only；当前管理进程实际使用的监听地址与预览来源地址 |
+| `active_proxy`、`proxy_pool` | response-only；当前生成服务实际使用的出口（含 `proxy` 留空时的系统代理）与代理池健康状态 |
+| `active_requests` | response-only；当前生成服务进行中的请求数 |
+| `management_restart_required` | response-only；保存的 `listen_addr` 或 `preview_listen_addr` 与当前管理进程不同 |
+| `service_restart_required` | response-only；生成服务运行中，且保存的 `auth_states` 或 `waa_backend` 与当前生成服务实例不同 |
 
-`PUT /api/config` 原子保存配置。监听地址、API key 和管理凭据在管理进程重启后生效；Worker 容量与换号次数上限保存后立即作用于当前生成服务；模型映射、非流式保活、假流式、搜索型号、全模型搜索与媒体输出设置在每个请求开始时读取，保存后作用于新请求，进行中的请求沿用开始时的值；账户路径、代理、timeout、临时对话与上游通道选项在 Stop/Start 创建的新生成服务实例中生效。启动时读取最新配置；配置加载、校验、实例创建失败或启用前取消时保留原实例，切换到新实例后由它完成启动或进入 `STOPPED`。
+`PUT /api/config` 原子保存配置。除监听地址（`listen_addr`、`preview_listen_addr`，需重启管理进程）、账户目录与 WAA 后端（`auth_states`、`waa_backend`，生成服务运行中需重启生成服务，可经 `POST /api/control/restart` 一键重启）以及 `auto_start`（下次启动程序生效）外，其余全部配置保存后对下一次请求立即生效且不中断进行中的请求。启动时读取最新配置；配置加载、校验、实例创建失败或启用前取消时保留原实例，切换到新实例后由它完成启动或进入 `STOPPED`。
 
 `GET /api/events` 的初始顺序为 `status`、`models`、`accounts`、最近 200 条 `log`、`cooldowns`、按开始时间排序的活动 `request`。后续事件的 `data` 形状：
 
@@ -2222,7 +2238,7 @@ Gemini `GET /v1beta/models` 返回 `{"models":[...]}`，单模型路由直接返
 
 管理模型中的 `description`、token limits、capabilities、capability options、access modes 与 false `paid` 使用 `omitempty`；OpenAI 和 Gemini 响应始终包含身份、methods 与 token limits，并在 map/slice 非空或 `paid=true` 时增加对应扩展字段。
 
-管理目录合并全部账户的上游实时模型集合，顺序沿用各账户 `ListModels` 的上游顺序：只出现在后一个账户目录中的模型排在它在该目录中的前一个模型之后，没有前一个已知模型时排在该目录首个已知模型之前，该目录没有已知模型时排在末尾；在此顺序上依次排列有可用通道的普通模型、经后台任务生成的 agent（`interaction_task`，如 Antigravity 与 Deep Research，不论有无可用通道）与没有可用通道的普通模型。
+管理目录合并全部账户的上游实时模型集合，顺序沿用各账户 `ListModels` 的上游顺序：只出现在后一个账户目录中的模型排在它在该目录中的前一个模型之后，没有前一个已知模型时排在该目录首个已知模型之前，该目录没有已知模型时排在末尾；在此顺序上依次排列有可用通道的普通模型、agent（`interaction_agent`，如 Antigravity 与 Deep Research，不论有无可用通道）与没有可用通道的普通模型。
 
 公开目录保留当前公开协议承载其调用方法、且已启用通道可以提供的模型；启用 Build 通道时同时包含 Build 独有的可生成模型，`channels` 列出可调用该模型的通道，见 [Build 通道](build.md)。启用账户的权益都不满足 AccessModes 的模型同样列出，不含 `channels`。短期冷却和忙碌状态由请求调度处理。
 
@@ -2919,6 +2935,24 @@ delta 联合类型为 `text_delta{text}`、`citations_delta{citation}`、`thinki
 - tool_use 先发送空 input，再通过 `input_json_delta` 发送完整参数 JSON
 - 搜索块在来源汇总后以完整的 start/stop block 输出，查询计数随最终 `message_delta.usage` 返回
 
+### Gemini 声音
+
+`/v1beta/voices` 与 Gemini API VoicesService 同形，字段为 snake_case。官网语音页的 MakerSuite `CreateVoice`、`ListVoices`、`GetVoice` 与 `DeleteVoice` 需要 Gemini API 付费层级的 API key，Google AI 方案账户不带 API key 调用时返回 400 `INVALID_ARGUMENT`；服务自己保存 prompted 声音，在预置音色上以风格提示生成语音：
+
+| 操作 | 行为 |
+| --- | --- |
+| 创建 | `voice.type` 为 `prompted`，`prompted.input` 必填，`store` 省略或为 `true` |
+| 挑选音色 | `gemini-flash-lite-latest` 从 Voice Design 模型的目录音色中排出最贴近描述的 3 个互不相同的音色，同一模型与描述的创建依次取下一个，排名保留到服务重启 |
+| 试听 | 以描述为 SpeechMetadata style，在该音色上朗读文本模型按人设写的一句台词，`sample_audio` 为 24 kHz WAV |
+| 保存 | `runtime/voices/<id>.json` 与 `<id>.wav`，ID 为 `voice_` 加 16 位十六进制 |
+| 列出 | 自定义声音（最新的在前）后接 Voice Design 模型的目录音色（生成服务未启动时只有自定义声音），按 `language_code`、`region_code`、`accent`、`gender`、`pitch`、`persona`、`context`、`type` 与 `search` 筛选，`page_size` 默认 50、最多 1000 |
+| 读取与删除 | `GET` 返回带 `sample_audio` 的声音，声音不存在时返回 404 `NOT_FOUND` |
+| 复刻 | `type` 为 `replicated` 时返回 400 `FAILED_PRECONDITION` |
+
+- Voice Design 模型为请求的 `voice.model`，省略时为目录中第一个带 `speech_metadata` 与 `speech_route` 能力的模型
+- 自定义声音的 `base_voice` 是生成时使用的预置音色
+- Gemini `voiceConfig.voice` 或 `prebuiltVoiceConfig.voiceName`、OpenAI Speech `voice` 与 Interactions `speech_config` 的 `voice` 引用自定义声音（可带 `voices/` 前缀）时，请求改写为它的预置音色，描述写在对应台词的 style 之前；多说话人请求只改写 speaker 与该说话人相同的台词；未保存的 `voice_...` 与 `voicekey_...` 写入 VoiceConfig field 5 发给上游
+
 ### Gemini Interactions
 
 `POST /v1beta/interactions` 与 `POST /v1/interactions` 接受同一创建请求，通过 `x-goog-api-key`、Bearer 或 `key` 查询参数认证。
@@ -2972,7 +3006,7 @@ delta 联合类型为 `text_delta{text}`、`citations_delta{citation}`、`thinki
 
 音频 `mime_type` 为 `audio/wav`、`audio/l16`、`audio/mp3`、`audio/ogg_opus`、`audio/alaw` 或 `audio/mulaw`，非流式默认 `audio/wav`，流式默认 `audio/l16`。输出内容的 `mime_type` 依次为 `audio/wav`、`audio/l16`、`audio/mp3`、`audio/ogg`、`audio/alaw`、`audio/mulaw`，`sample_rate` 与 `channels` 为实际值。
 
-- TTS 上游为 24 kHz、16-bit 小端、单声道 PCM，上游返回 WAV 时剥去 RIFF 头取 PCM，Lyria 等返回的 MP3 先解码为 PCM；请求 `audio/mp3` 且未改采样率、未指定 `bit_rate` 时原样返回上游 MP3
+- TTS 上游为 24 kHz、16-bit 小端、单声道 PCM，Lyria 等返回的 MP3 先解码为 PCM；请求 `audio/mp3` 且未改采样率、未指定 `bit_rate` 时原样返回上游 MP3
 - `sample_rate` 省略时使用上游采样率，指定时重采样；MP3 取 32、44.1、48 kHz，Ogg Opus 取 8、12、16、24、48 kHz，均为不低于目标采样率的最小值，超出时取最高值
 - `bit_rate` 以 bit/s 计，用于 MP3（CBR 32000–320000 取最接近值，默认 192000）与 Opus
 - 上游为 PCM 且不重采样时，`audio/l16`、`audio/alaw`、`audio/mulaw` 逐块输出，其余情况在音频汇总完成后发送一个完整块

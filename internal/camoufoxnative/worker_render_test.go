@@ -90,4 +90,15 @@ func TestIdleRenderSuspensionKeeps60HzAndRespectsActiveRequests(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("活跃请求结束后等待空闲暂停图层绘制超时")
 	}
+
+	// 5. 多标签页切换（selectTab）时，选中目标标签页的表达式显式确保其 renderLayers = true
+	if err := worker.selectTab(context.Background(), "tab-2"); err != nil {
+		t.Fatalf("selectTab 失败: %v", err)
+	}
+	mu.Lock()
+	lastExpr := exprs[len(exprs)-1]
+	mu.Unlock()
+	if !strings.Contains(lastExpr, `"tab-2"`) || !strings.Contains(lastExpr, "selectedBrowser.renderLayers = true") {
+		t.Fatalf("期望 selectTab 显式开启目标标签页 renderLayers，实际表达式: %s", lastExpr)
+	}
 }

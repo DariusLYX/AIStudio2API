@@ -78,6 +78,12 @@ func ContextWithAPIKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, apiKeyContextKey{}, key)
 }
 
+// APIKeyFromContext 返回请求上下文中所用的 API key，没有时为空
+func APIKeyFromContext(ctx context.Context) string {
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	return key
+}
+
 // accountContextKey 是请求上下文中指定账户的键
 type accountContextKey struct{}
 
@@ -115,6 +121,31 @@ func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 	defer p.mu.Unlock()
 	p.apiKeyAccounts = maps.Clone(accounts)
 	p.notifyLocked()
+}
+
+// SetGenerateContentAccounts 设置被迁移到任务接口的模型改走 GenerateContent 的账户
+func (p *AccountPool) SetGenerateContentAccounts(accountIDs []string) {
+	accounts := make(map[string]bool, len(accountIDs))
+	for _, accountID := range accountIDs {
+		accounts[accountID] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.generateContentAccounts = accounts
+}
+
+// routeFor 返回模型选路 route 在租约账户上的实际选路：账户设为改走 GenerateContent 时，被迁移到任务接口的模型（后台任务的模型目标）改走 GenerateContent
+func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
+	if !route.IsModel() || !route.IsTask() {
+		return route
+	}
+	l.pool.mu.Lock()
+	generateContent := l.pool.generateContentAccounts[l.account.ID]
+	l.pool.mu.Unlock()
+	if generateContent {
+		return ResolveInteractionRouting(0, false)
+	}
+	return route
 }
 
 // ScopedSelection 把请求指定的账户、顺序规则、所用 API key 与模型绑定的账户并入选择，指定账户与绑定资源的选择不受模型绑定限制
@@ -358,7 +389,7 @@ func (p *AccountPool) accountChannelCooldownLocked(account *Account, selection A
 	return earliest, !earliest.Until.IsZero()
 }
 
-// channelCandidatesLocked 按 indices 的账户顺序与通道顺序展开候选，轮询策略改按账户 ID 排序并从上次选中组合之后开始
+// channelCandidatesLocked 按 indices 的账户顺序与通道顺序展开候选，轮询策略按最近使用时间最久优先排列
 func (p *AccountPool) channelCandidatesLocked(indices []int, selection AccountSelection) []channelCandidate {
 	channels := p.selectionChannelsLocked(selection)
 	candidates := make([]channelCandidate, 0, len(indices)*len(channels))
@@ -370,25 +401,23 @@ func (p *AccountPool) channelCandidatesLocked(indices []int, selection AccountSe
 	if p.routingStrategy != "round-robin" || len(indices) <= 1 && len(channels) <= 1 {
 		return candidates
 	}
+	scope := selectionAccessScope(selection)
+	byPair := p.lastUsed[scope]
 	rank := func(channel Channel) int { return slices.Index(channels, channel) }
 	sort.SliceStable(candidates, func(left, right int) bool {
-		leftID, rightID := p.accounts[candidates[left].index].ID, p.accounts[candidates[right].index].ID
+		leftID := p.accounts[candidates[left].index].ID
+		rightID := p.accounts[candidates[right].index].ID
+		leftUsed := byPair[channelUseKey{accountID: leftID, channel: candidates[left].channel}]
+		rightUsed := byPair[channelUseKey{accountID: rightID, channel: candidates[right].channel}]
+		if diff := compareLastUsed(leftUsed, rightUsed); diff != 0 {
+			return diff < 0
+		}
 		if leftID != rightID {
 			return leftID < rightID
 		}
 		return rank(candidates[left].channel) < rank(candidates[right].channel)
 	})
-	key := selectionAccessScope(selection)
-	lastAccount := p.lastPicked[key]
-	lastChannel := p.lastPickedChannel[key]
-	start := sort.Search(len(candidates), func(position int) bool {
-		account := p.accounts[candidates[position].index].ID
-		if account != lastAccount {
-			return account > lastAccount
-		}
-		return lastChannel != "" && rank(candidates[position].channel) > rank(lastChannel)
-	})
-	return append(candidates[start:], candidates[:start]...)
+	return candidates
 }
 
 // AssistantModel 判断模型是否为经 Build 写代码助手生成的 -build 模型
@@ -628,4 +657,20 @@ func (p *AccountPool) AccountChannelAvailable(accountID string, selection Accoun
 	}
 	_, cooling := p.accountChannelCooldownLocked(account, selection, time.Now())
 	return !cooling
+}
+
+// AccountsMissingBuildCatalog 返回启用、可同步且尚未缓存 Build 模型目录的账户 ID
+func (p *AccountPool) AccountsMissingBuildCatalog() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var ids []string
+	for _, account := range p.accounts {
+		if !account.Config.Enabled || len(account.buildModels) > 0 {
+			continue
+		}
+		if account.State == AccountReady || account.State == AccountBusy || account.State == AccountCooldown {
+			ids = append(ids, account.ID)
+		}
+	}
+	return ids
 }

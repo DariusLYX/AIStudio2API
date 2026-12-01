@@ -24,41 +24,45 @@ import (
 type accessLogContextKey struct{}
 
 type accessLogMetadata struct {
-	mu              sync.Mutex
-	admin           AdminService
-	method          string
-	path            string
-	started         bool
-	generation      bool
-	model           string
-	account         string
-	channel         string
-	finishReason    string
-	err             string
-	canceled        bool
-	detached        bool
-	failureStatus   int
-	firstEvent      time.Duration
-	firstOutput     int64
-	trailingError   string
-	upstreamBytes   int64
-	usage           *aistudio.Usage
-	toolCalls       int
-	inputMessages   int
-	inputTextChars  int
-	inputMedia      int
-	inputMediaBytes int64
-	inputFiles      int
-	temperature     string
-	topP            string
-	thinking        string
-	maxOutputTokens string
-	requestID       string
-	startedAt       time.Time
-	queueWait       time.Duration
-	proof           ProofTiming
-	attempts        []RequestAttempt
-	authorized      bool
+	mu                     sync.Mutex
+	admin                  AdminService
+	method                 string
+	path                   string
+	started                bool
+	generation             bool
+	model                  string
+	account                string
+	channel                string
+	finishReason           string
+	err                    string
+	canceled               bool
+	detached               bool
+	failureStatus          int
+	firstEvent             time.Duration
+	firstOutput            int64
+	trailingError          string
+	upstreamBytes          int64
+	usage                  *aistudio.Usage
+	toolCalls              int
+	replyTool              bool
+	replyToolCalls         int
+	replyToolContinuations int
+	inputMessages          int
+	inputTextChars         int
+	inputMedia             int
+	inputMediaBytes        int64
+	inputFiles             int
+	temperature            string
+	topP                   string
+	thinking               string
+	maxOutputTokens        string
+	requestID              string
+	startedAt              time.Time
+	queueWait              time.Duration
+	proof                  ProofTiming
+	attempts               []RequestAttempt
+	authorized             bool
+	apiKey                 string
 }
 
 type accessLogResponseWriter struct {
@@ -135,12 +139,13 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	return AccessLog{
 		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput, TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
+		ReplyTool: metadata.replyTool, ReplyToolCalls: metadata.replyToolCalls, ReplyToolContinuations: metadata.replyToolContinuations,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized,
+		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -171,13 +176,24 @@ func DetachAccessLog(ctx context.Context) {
 	}
 }
 
-// markAccessLogAuthorized 标记请求已通过公开 API key 校验
-func markAccessLogAuthorized(ctx context.Context) {
+// markAccessLogAuthorized 标记请求已通过公开 API key 校验，apiKey 是所用 key 的标识，没有配置 key 时为空
+func markAccessLogAuthorized(ctx context.Context, apiKey string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		metadata.authorized = true
+		metadata.apiKey = apiKey
 		metadata.mu.Unlock()
 	}
+}
+
+// accessLogAPIKey 返回请求已记下的 API key 标识
+func accessLogAPIKey(ctx context.Context) string {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.apiKey
+	}
+	return ""
 }
 
 // AddAccessLogAttempt 追加一次未成功的上游尝试
@@ -407,6 +423,35 @@ func SetAccessLogGenerationResult(ctx context.Context, usage *aistudio.Usage, to
 	}
 }
 
+// SetAccessLogReplyTool 记录本次生成尝试是否实际启用回复工具并重置 final 调用与续接轮数计数
+func SetAccessLogReplyTool(ctx context.Context, enabled bool) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.replyTool = enabled
+		metadata.replyToolCalls = 0
+		metadata.replyToolContinuations = 0
+		metadata.mu.Unlock()
+	}
+}
+
+// AddAccessLogReplyToolCall 累加本次生成解包的回复工具 final 调用次数
+func AddAccessLogReplyToolCall(ctx context.Context) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.replyToolCalls++
+		metadata.mu.Unlock()
+	}
+}
+
+// AddAccessLogReplyToolContinuation 累加本次生成回复工具 more=true 触发的自动续接轮数
+func AddAccessLogReplyToolContinuation(ctx context.Context) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.replyToolContinuations++
+		metadata.mu.Unlock()
+	}
+}
+
 func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
@@ -447,10 +492,14 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func isLoopbackRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && net.ParseIP(host).IsLoopback() && loopbackHost(r.Host)
+}
+
 func loopbackMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil || !net.ParseIP(host).IsLoopback() || !loopbackHost(r.Host) {
+		if !isLoopbackRequest(r) {
 			writeAdminError(w, http.StatusForbidden, "control_plane_forbidden", "Control plane is only available from loopback")
 			return
 		}
@@ -473,11 +522,12 @@ func loopbackHost(host string) bool {
 }
 
 // browserOriginMiddleware 在未配置 API key 时拒绝外部网页与 null 来源的浏览器请求
-func browserOriginMiddleware(requiredKey string, next http.Handler) http.Handler {
-	if strings.TrimSpace(requiredKey) != "" {
-		return next
-	}
+func browserOriginMiddleware(requiredKey func() string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(requiredKey()) != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		originValue := strings.TrimSpace(r.Header.Get("Origin"))
 		if originValue == "" {
 			next.ServeHTTP(w, r)
@@ -565,14 +615,21 @@ func sameOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func authMiddleware(configuredKeys string, next http.Handler) http.Handler {
-	keys := apiKeys(configuredKeys)
+// authMiddleware 校验公开请求的 API key，成功后记下脱敏标识并把匹配的 key 放进请求上下文供账户池选号
+func authMiddleware(configuredKeys func() string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(keys) > 0 && !checkAPIKeyMatches(r, keys) {
-			writeAuthError(w, r)
-			return
+		keys := apiKeys(configuredKeys())
+		label := ""
+		if len(keys) > 0 {
+			key, ok := matchedAPIKey(r, keys)
+			if !ok {
+				writeAuthError(w, r)
+				return
+			}
+			label = apiKeyLabel(key)
+			r = r.WithContext(aistudio.ContextWithAPIKey(r.Context(), key))
 		}
-		markAccessLogAuthorized(r.Context())
+		markAccessLogAuthorized(r.Context(), label)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -610,23 +667,6 @@ func accountContextMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// apiKeyContextMiddleware 把请求所用的已配置 API key 放进请求上下文，供账户池按 key 绑定的账户选号
-func apiKeyContextMiddleware(configuredKeys string, next http.Handler) http.Handler {
-	keys := apiKeys(configuredKeys)
-	if len(keys) == 0 {
-		return next
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, candidate := range apiKeyCandidates(r) {
-			if candidate != "" && slices.Contains(keys, candidate) {
-				r = r.WithContext(aistudio.ContextWithAPIKey(r.Context(), candidate))
-				break
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 // apiKeys 返回逗号分隔、去掉空白的已配置 API key
 func apiKeys(configuredKeys string) []string {
 	var keys []string
@@ -652,19 +692,25 @@ func apiKeyCandidates(r *http.Request) []string {
 	return candidates
 }
 
-// checkAPIKeyMatches 判断请求头或 URL 中任一 API key 是否与配置的某个 key 相同
-func checkAPIKeyMatches(r *http.Request, keys []string) bool {
+// matchedAPIKey 返回请求头或 URL 中与配置相同的第一个 API key
+func matchedAPIKey(r *http.Request, keys []string) (string, bool) {
 	for _, cand := range apiKeyCandidates(r) {
 		if cand == "" {
 			continue
 		}
 		for _, key := range keys {
 			if subtle.ConstantTimeCompare([]byte(cand), []byte(key)) == 1 {
-				return true
+				return key, true
 			}
 		}
 	}
-	return false
+	return "", false
+}
+
+// apiKeyLabel 返回请求记录中 API key 的标识：圆点加 key 的末 4 个字符，不足 8 个字符的 key 只取后一半；末几位相同的 key 为同一个标识
+func apiKeyLabel(key string) string {
+	runes := []rune(key)
+	return "••••" + string(runes[len(runes)-min(4, len(runes)/2):])
 }
 
 // bearerToken 返回 Authorization Bearer 凭据

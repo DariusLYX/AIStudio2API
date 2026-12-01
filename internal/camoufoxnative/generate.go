@@ -94,8 +94,6 @@ type chatTab struct {
 	contents []json.RawMessage
 	// dirty 表示上一轮请求在界面操作、点击 Run 后或流式传输中途失败，页面可能残留未同步的对话或弹窗状态
 	dirty bool
-	// resetting 表示页面正在原标签页重新载入
-	resetting bool
 	// unsent 表示输入框或函数响应输入框中留有已粘贴、页面没有发出的输入，下一轮全选后粘贴，原本要 Rerun 时先开新对话
 	unsent bool
 }
@@ -317,6 +315,11 @@ func nextTabAction(tabModel string, previous []json.RawMessage, model string, co
 		return chatNew
 	}
 	return nextChatAction(previous, contents)
+}
+
+// StartsNewChat 返回页面上一次发出的对话 previous 之后要发出 contents 时是否先开新对话
+func StartsNewChat(previous, contents []json.RawMessage) bool {
+	return nextChatAction(previous, contents) == chatNew
 }
 
 // ContinuesChat 判断当前 Worker 是否有空闲标签页正在进行该对话的上一轮，供多账户调度器优先复用同一账户保持多轮连续对话
@@ -951,11 +954,7 @@ func (worker *Worker) acquireChat(ctx context.Context, model string, contents []
 			worker.useTab(chosen.contextID)
 			return chosen, nil
 		}
-		resetting := false
-		for _, tab := range worker.chats {
-			resetting = resetting || tab.resetting
-		}
-		if !resetting && !worker.chatOpening {
+		if !worker.chatOpening {
 			if waited && worker.chatOpenErr != nil {
 				return nil, worker.chatOpenErr
 			}
@@ -1004,6 +1003,7 @@ func (worker *Worker) openChat() {
 		worker.chatOpening = false
 		if err == nil && !closed && !stale {
 			worker.chats = append(worker.chats, tab)
+			worker.syncReadyPages()
 		} else if err == nil && worker.selected == tab.contextID {
 			worker.selected = ""
 		}
@@ -1019,6 +1019,11 @@ func (worker *Worker) openChat() {
 
 // loadChat 新建标签页、选中后在其中载入官网页面，返回空闲的界面对话标签页
 func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, error) {
+	unboost, err := worker.boostFrames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unboost()
 	contextID, err := worker.createTab(ctx)
 	if err != nil {
 		return nil, err
@@ -1042,6 +1047,7 @@ func (worker *Worker) releaseChat(tab *chatTab, completed bool) {
 	retired := worker.tabs[tab.contextID] != nil && worker.tabs[tab.contextID].retired
 	shouldBrowse := completed && !worker.closed && !retired
 	tab.busy = false
+	worker.syncReadyPages()
 	worker.notifyChats()
 	worker.mu.Unlock()
 	worker.finishRequest(tab.contextID)
@@ -1089,7 +1095,7 @@ func (worker *Worker) selectChat(ctx context.Context, tab *chatTab) error {
 	if selected == tab.contextID {
 		return nil
 	}
-	if _, err := worker.chromeEvaluate(ctx, fmt.Sprintf(selectTabExpression, tab.contextID)); err != nil {
+	if _, err := worker.evaluateChrome(ctx, fmt.Sprintf(selectTabExpression, tab.contextID)); err != nil {
 		return fmt.Errorf("选中标签页: %w", err)
 	}
 	if err := worker.client.waitFor(ctx, tab.contextID, `document.visibilityState === 'visible'`, 10*time.Second); err != nil {

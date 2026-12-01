@@ -39,7 +39,11 @@ type runtimeAdmin struct {
 	configPath  string
 	config      config.Config
 	proxies     *aistudio.ProxyPool
+	proxyMu     sync.RWMutex
 	globalProxy string
+	activeProxy string
+	probeMu     sync.Mutex
+	probeCancel context.CancelFunc
 
 	transitionMu sync.Mutex
 	// transitions 是各账户进行中的后台收尾：启停收尾与添加、导入、登录后的目录同步
@@ -260,10 +264,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 			if savedID == "" {
 				return false, nil
 			}
-			admin.requests.logStage(savedLabel, "INFO", api.LogStage{Name: "账户添加", Step: 3, Steps: 3}, "核对账户验证状态")
-			target, done := admin.accountCommit()
-			defer done()
-			return target.verifyAccountNow(checkCtx, savedID, updated)
+			return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户添加", Step: 3, Steps: 3}, savedLabel, savedID, updated)
 		},
 		OnVerifyStep: func(step string) { reportAccountVerifyStep(ctx, step) },
 	})
@@ -334,9 +335,6 @@ func enrichChromeImportProfiles(profiles []api.ChromeImportProfile, statuses []a
 
 // CheckChromeImportTiers 按需并发查询选中本机 Chrome 账号的 AI Studio 权益，每完成一个即通过 emit 回调输出
 func (admin *runtimeAdmin) CheckChromeImportTiers(ctx context.Context, input api.ChromeTierCheckInput, emit func(api.ChromeProfileTier)) error {
-	if len(input.AccountIDs) == 0 {
-		return invalidAccount(fmt.Errorf("未选择 Chrome 账号"))
-	}
 	root, err := chromeauth.DefaultChromeRoot()
 	if err != nil {
 		return err
@@ -392,6 +390,9 @@ func restrictedChromeSelection(accounts []chromeauth.Account, ids []string, exis
 	return nil
 }
 
+// browserDebugReadTimeout 是扫描单个本机远程调试浏览器读取 Cookie 的最长时间
+const browserDebugReadTimeout = 15 * time.Second
+
 // CookieBrowsers 列出本机开启远程调试的浏览器，读取其 Cookie 并经 proxy 识别其中各会话登录 AI Studio 的账户，每个账户一项，proxy 为空时用默认出口
 func (admin *runtimeAdmin) CookieBrowsers(ctx context.Context, proxy string) ([]api.CookieBrowser, error) {
 	addresses, err := chromeauth.DebugAddresses(ctx)
@@ -405,14 +406,16 @@ func (admin *runtimeAdmin) CookieBrowsers(ctx context.Context, proxy string) ([]
 	for index, address := range addresses {
 		group.Go(func() {
 			browser := api.CookieBrowser{Address: address}
-			name, err := chromeauth.DebugBrowserName(ctx, address)
+			readCtx, cancel := context.WithTimeout(ctx, browserDebugReadTimeout)
+			source, err := chromeauth.ReadBrowserCookies(readCtx, address)
+			cancel()
+			browser.Browser = source.Product
 			if err != nil {
 				browser.Error = err.Error()
 				browsers[index] = []api.CookieBrowser{browser}
 				return
 			}
-			browser.Browser = name
-			accounts, err := admin.readCookieBrowser(ctx, &browser, proxy)
+			accounts, err := admin.readCookieBrowser(ctx, &browser, proxy, source.Cookies)
 			browser.SignedOut = errors.Is(err, chromeauth.ErrSignedOut) || errors.Is(err, aistudio.ErrLoginCookieMissing)
 			if err != nil && !browser.SignedOut {
 				browser.Error = err.Error()
@@ -424,13 +427,9 @@ func (admin *runtimeAdmin) CookieBrowsers(ctx context.Context, proxy string) ([]
 	return append([]api.CookieBrowser{}, slices.Concat(browsers...)...), nil
 }
 
-// readCookieBrowser 读取调试浏览器的 Cookie，经 proxy 识别其中各会话登录 AI Studio 的账户
-func (admin *runtimeAdmin) readCookieBrowser(ctx context.Context, browser *api.CookieBrowser, proxy string) ([]chromeauth.CookieAccount, error) {
-	source, err := chromeauth.ReadCDPBrowser(ctx, browser.Address)
-	if err != nil {
-		return nil, err
-	}
-	state, err := aistudio.ParseCookieText(source.Cookies)
+// readCookieBrowser 解析调试浏览器的 Cookie 文本，经 proxy 识别其中各会话登录 AI Studio 的账户
+func (admin *runtimeAdmin) readCookieBrowser(ctx context.Context, browser *api.CookieBrowser, proxy, cookies string) ([]chromeauth.CookieAccount, error) {
+	state, err := aistudio.ParseCookieText(cookies)
 	if err != nil {
 		return nil, err
 	}
@@ -1152,10 +1151,7 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 		return nil
 	}
 	request.CheckVerification = func(checkCtx context.Context, updated aistudio.StorageState) (bool, error) {
-		admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户登录", Step: 3, Steps: 3}, "核对账户验证状态")
-		target, done := admin.accountCommit()
-		defer done()
-		return target.verifyAccountNow(checkCtx, accountID, updated)
+		return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户登录", Step: 3, Steps: 3}, label, accountID, updated)
 	}
 	request.OnVerifyStep = func(step string) { reportAccountVerifyStep(ctx, step) }
 	result, err := admin.login.Login(ctx, request)
@@ -1225,15 +1221,12 @@ func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, 
 		Directory:    directory,
 		StorageState: state,
 		AuthUser:     account.Config.AuthUser,
-		Proxy:        account.EffectiveProxy(admin.globalProxy),
+		Proxy:        account.EffectiveProxy(admin.currentGlobalProxy()),
 		Locale:       account.Config.Locale,
 		Timezone:     account.Config.Timezone,
 		View:         view,
 		CheckVerification: func(checkCtx context.Context, updated aistudio.StorageState) (bool, error) {
-			admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, "核对账户验证状态")
-			target, done := admin.accountCommit()
-			defer done()
-			return target.verifyAccountNow(checkCtx, accountID, updated)
+			return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, label, accountID, updated)
 		},
 		OnVerifyStep: func(step string) { reportAccountVerifyStep(ctx, step) },
 	})
@@ -1262,6 +1255,18 @@ func reportAccountVerifyStep(ctx context.Context, step string) {
 	case "verify":
 		api.ReportTaskStep(ctx, api.TaskStepVerify)
 	}
+}
+
+// checkAccountVerification 执行一次账户验证状态核对，核对本身失败时写入 WARN 日志
+func (admin *runtimeAdmin) checkAccountVerification(checkCtx context.Context, stage api.LogStage, label string, accountID string, updated aistudio.StorageState) (bool, error) {
+	admin.requests.logStage(label, "INFO", stage, "核对账户验证状态")
+	target, done := admin.accountCommit()
+	defer done()
+	needVerify, err := target.verifyAccountNow(checkCtx, accountID, updated)
+	if err != nil && checkCtx.Err() == nil {
+		admin.requests.logStage(label, "WARN", stage, "账户验证核对失败", "error", err)
+	}
+	return needVerify, err
 }
 
 // verifiedAccount 在后台同步账户目录并核对一次验证状态，立即返回账户
@@ -1370,7 +1375,7 @@ func (admin *runtimeAdmin) saveLogin(ctx context.Context, accountID string, stat
 	if err := replaceAccountState(lease, state, fingerprintDirectory); err != nil {
 		return nil, errors.Join(err, lease.Release())
 	}
-	if err := setCookieAuthUser(lease, 0, admin.workers.prepareUpdate); err != nil {
+	if err := setImportedAccountConfig(lease, 0, "", admin.workers.prepareUpdate); err != nil {
 		return nil, errors.Join(err, lease.Release())
 	}
 	if err := admin.service.changeModels(func() error {
@@ -1415,26 +1420,6 @@ func setImportedAccountConfig(lease *aistudio.AccountLease, authUser int, defaul
 	if !authUserChanged {
 		return lease.SaveConfig(accountConfig)
 	}
-	workerUpdate, err := prepare(account, accountConfig)
-	if err != nil {
-		return err
-	}
-	if err := lease.SaveConfig(accountConfig); err != nil {
-		workerUpdate.Discard()
-		return err
-	}
-	workerUpdate.Commit()
-	return nil
-}
-
-// setCookieAuthUser 把账户 Cookie 的会话序号改为 authUser 并同步到 Worker
-func setCookieAuthUser(lease *aistudio.AccountLease, authUser int, prepare func(*aistudio.Account, aistudio.AccountConfig) (*accountWorkerUpdate, error)) error {
-	account := lease.Account()
-	if account.Config.AuthUser == authUser {
-		return nil
-	}
-	accountConfig := account.Config
-	accountConfig.AuthUser = authUser
 	workerUpdate, err := prepare(account, accountConfig)
 	if err != nil {
 		return err
@@ -1624,6 +1609,61 @@ func (admin *runtimeAdmin) proxyPoolStatus() []api.AdminProxy {
 	return pool
 }
 
+func (admin *runtimeAdmin) setProxyState(globalProxy, activeProxy string) {
+	admin.proxyMu.Lock()
+	admin.globalProxy = strings.TrimSpace(globalProxy)
+	admin.activeProxy = strings.TrimSpace(activeProxy)
+	admin.config.Proxy = admin.activeProxy
+	admin.proxyMu.Unlock()
+}
+
+func (admin *runtimeAdmin) currentGlobalProxy() string {
+	admin.proxyMu.RLock()
+	defer admin.proxyMu.RUnlock()
+	return admin.globalProxy
+}
+
+func (admin *runtimeAdmin) currentActiveProxy() string {
+	admin.proxyMu.RLock()
+	active := admin.activeProxy
+	fallback := admin.config.Proxy
+	admin.proxyMu.RUnlock()
+	if active != "" {
+		return active
+	}
+	return fallback
+}
+
+// ProxyState 返回当前生效的代理展示串与代理池健康状态
+func (admin *runtimeAdmin) ProxyState() (string, []api.AdminProxy) {
+	return admin.currentActiveProxy(), admin.proxyPoolStatus()
+}
+
+// ApplyProxy 热更新全局默认代理与代理池：更新传输、续签与 Worker 配置，并通过后台排空换绑重建受影响账户的 Worker，不中断进行中的请求
+func (admin *runtimeAdmin) ApplyProxy(rawProxy string) error {
+	if admin.proxies == nil || admin.service == nil {
+		return nil
+	}
+	proxyList, globalProxy, activeProxy, _ := resolveProxyConfig(rawProxy)
+	prevGlobal := admin.currentGlobalProxy()
+	prevActive := admin.currentActiveProxy()
+	if activeProxy == prevActive && globalProxy == prevGlobal {
+		return nil
+	}
+	if err := admin.service.setSharedGlobalProxy(globalProxy); err != nil {
+		return err
+	}
+	admin.setProxyState(globalProxy, activeProxy)
+	changed, err := admin.proxies.SetProxies(prevGlobal, proxyList)
+	admin.syncProxyProbe(len(proxyList), true)
+	if len(changed) > 0 {
+		admin.rebindAccounts(changed)
+	} else {
+		admin.publishRuntimeSnapshot(admin.lifecycle)
+	}
+	return err
+}
+
 func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 	if proxy := strings.TrimSpace(accountProxy); proxy != "" {
 		return proxy
@@ -1631,12 +1671,12 @@ func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 	if proxy := admin.proxies.Next(); proxy != "" {
 		return proxy
 	}
-	return admin.globalProxy
+	return admin.currentGlobalProxy()
 }
 
 func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory string) aistudio.IsolatedLoginRequest {
 	return aistudio.IsolatedLoginRequest{
-		Directory: directory, Proxy: account.EffectiveProxy(admin.globalProxy),
+		Directory: directory, Proxy: account.EffectiveProxy(admin.currentGlobalProxy()),
 		Locale: account.Config.Locale, Timezone: account.Config.Timezone,
 	}
 }
@@ -1647,10 +1687,11 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		Proxy: status.Proxy, Egress: status.Egress, Locale: status.Locale, Timezone: status.Timezone,
 		Models: status.Models, BenefitTier: status.BenefitTier, Message: status.Message,
 		PairingRenewedAt: pairingRenewedAt(status.Directory),
-		Transition:           string(status.Transition), ActiveRequests: status.ActiveRequests, CatalogError: status.CatalogError,
-		TransitionStep:       string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
+		Transition:       string(status.Transition), ActiveRequests: status.ActiveRequests, CatalogError: status.CatalogError,
+		TransitionStep: string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
 		VerificationRequired: status.VerificationRequired,
 		DeviceBoundSession:   status.DeviceBoundSession && !hasPairingRenewal(status.Directory),
+		MigratedModels:       status.MigratedModels,
 	}
 	if status.Transition != "" {
 		account.TransitionSince = &status.TransitionSince
@@ -1697,7 +1738,7 @@ func (admin *runtimeAdmin) RuntimeConfig(context.Context) (api.RuntimeConfig, er
 		return api.RuntimeConfig{}, err
 	}
 	value := runtimeConfigDTO(cfg)
-	value.ActiveProxy = admin.config.Proxy
+	value.ActiveProxy = admin.currentActiveProxy()
 	value.ProxyPool = admin.proxyPoolStatus()
 	return value, nil
 }
@@ -1743,6 +1784,8 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		AccountOrder:           strings.TrimSpace(value.AccountOrder),
 		AccountOrderRules:      orderRules,
 		MaxAccountSwitches:     value.MaxAccountSwitches,
+		AccountSwitchInterval:  strings.ToLower(strings.TrimSpace(value.AccountSwitchInterval)),
+		MaxQuotaSwitches:       strings.ToLower(strings.TrimSpace(value.MaxQuotaSwitches)),
 		UpstreamChannels:       value.UpstreamChannels,
 		ModelMapping:           strings.TrimSpace(value.ModelMapping),
 		ModelChannels:          strings.TrimSpace(value.ModelChannels),
@@ -1751,6 +1794,8 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		WAABackend:             value.WAABackend,
 		MediaOutput:            strings.ToLower(strings.TrimSpace(value.MediaOutput)),
 		MediaBaseURL:           strings.TrimSpace(value.MediaBaseURL),
+		BuildChatModels:        value.BuildChatModels, HideModels: strings.TrimSpace(value.HideModels),
+		GenerateContentAccounts: strings.TrimSpace(value.GenerateContentAccounts), SillyTavernAPIKeys: strings.TrimSpace(value.SillyTavernAPIKeys),
 	}.KeepEnvironment(saved)
 	if err := cfg.Validate(); err != nil {
 		return api.RuntimeConfig{}, invalidConfigError(err)
@@ -1763,7 +1808,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	models, _ := admin.CatalogModels(context.Background())
 	admin.requests.publish(api.AdminEvent{Type: "models", Data: map[string]any{"models": models}})
 	value = runtimeConfigDTO(cfg)
-	value.ActiveProxy = admin.config.Proxy
+	value.ActiveProxy = admin.currentActiveProxy()
 	value.ProxyPool = admin.proxyPoolStatus()
 	return value, nil
 }
@@ -2092,7 +2137,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		ContinuationRewrite: cfg.ContinuationRewrite, ContinuationPrompt: cfg.ContinuationPrompt,
 		ReplyTool: cfg.ReplyTool, UserMessageRewrite: cfg.UserMessageRewrite, ThinkingGuard: cfg.ThinkingGuard,
 		FirstEventHedge: cfg.FirstEventHedge, FirstEventHedgeModels: cfg.FirstEventHedgeModels, FirstEventTimeout: cfg.FirstEventTimeout, AuthStates: cfg.AuthStates, ListenAddr: cfg.ListenAddr, APIKey: cfg.ProxyAPIKey,
-		ActiveListenAddr: cfg.ListenAddr, ActiveAPIKey: cfg.ProxyAPIKey,
+		ActiveListenAddr:  cfg.ListenAddr,
 		PreviewListenAddr: cfg.PreviewListenAddr, ActivePreviewListenAddr: cfg.PreviewListenAddr,
 		Proxy: cfg.Proxy, InitTimeout: cfg.InitTimeout.String(), RequestTimeout: cfg.RequestTimeout.String(),
 		WarmWorkerLimit: cfg.WarmWorkerLimit, MaxActiveWorkers: cfg.MaxActiveWorkers,
@@ -2102,6 +2147,8 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		AccountOrder:           cfg.AccountOrder,
 		AccountOrderRules:      &orderRules,
 		MaxAccountSwitches:     cfg.MaxAccountSwitches,
+		AccountSwitchInterval:  cfg.AccountSwitchInterval,
+		MaxQuotaSwitches:       cfg.MaxQuotaSwitches,
 		UpstreamChannels:       cfg.UpstreamChannels,
 		ModelMapping:           cfg.ModelMapping,
 		ModelChannels:          cfg.ModelChannels,
@@ -2112,6 +2159,8 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		MediaBaseURL:           cfg.MediaBaseURL,
 		Environment:            append([]string{}, cfg.Environment...),
 		Invalid:                invalidConfigDTO(cfg.Invalid),
+		BuildChatModels:        cfg.BuildChatModels, HideModels: cfg.HideModels,
+		GenerateContentAccounts: cfg.GenerateContentAccounts, SillyTavernAPIKeys: cfg.SillyTavernAPIKeys,
 	}
 }
 
