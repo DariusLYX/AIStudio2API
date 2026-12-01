@@ -1073,6 +1073,11 @@ func (worker *Worker) simulatePostTurnReading(tab *chatTab) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	unboost, err := worker.boostFrames(ctx)
+	if err != nil {
+		return
+	}
+	defer unboost()
 	_ = client.simulateReading(ctx, tab.contextID, func() bool { return worker.inputWaiters.Load() > 0 })
 }
 

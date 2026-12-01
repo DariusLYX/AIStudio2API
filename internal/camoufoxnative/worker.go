@@ -78,14 +78,20 @@ type Worker struct {
 	inputMu sync.Mutex
 	// inputWaiters 是正在等待 inputMu 的前台操作数
 	inputWaiters atomic.Int32
-	// frameMu 保护 frameBoosts 与刷新帧率的切换
+	// frameMu 保护 frameBoosts、renderSuspended 与空闲计时器的切换
 	frameMu sync.Mutex
-	// frameBoosts 是进行中的界面操作数，大于 0 时页面以 interactiveFrameRate 刷新
+	// frameBoosts 是进行中的界面操作数，大于 0 时保持页面图层绘制
 	frameBoosts int
+	// renderSuspended 表示无头页面当前处于彻底空闲后的暂停图层绘制状态（60 Hz vsync 与页面可见性保持不变）
+	renderSuspended bool
 	// idle 在最后一次界面操作 idleMinimizeDelay 后发出 memory-pressure，由 frameMu 保护
 	idle *time.Timer
+	// idleRender 在界面操作与活跃请求全部结束且持续空闲 idleRenderSuspendDelay 后暂停图层光栅化，由 frameMu 保护
+	idleRender *time.Timer
 	// settle 在 Worker 就绪 readyMinimizeDelay 后发出一次 memory-pressure
 	settle *time.Timer
+	// evalChrome 用于测试注入浏览器界面层脚本执行，为空时调用 chromeEvaluate
+	evalChrome func(ctx context.Context, expression string) (map[string]any, error)
 }
 
 // tabUse 是一个标签页中进行中的受保护请求数，retired 表示该标签页已被重新载入的页面替换
@@ -148,6 +154,7 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 	if options.Headless && !options.liveView {
 		worker.idle = time.AfterFunc(idleMinimizeDelay, worker.minimizeMemory)
 		worker.settle = time.AfterFunc(readyMinimizeDelay, worker.minimizeMemory)
+		worker.idleRender = time.AfterFunc(idleRenderSuspendDelay, worker.suspendRendering)
 	}
 	failed = false
 	return worker, nil
@@ -247,14 +254,71 @@ func (worker *Worker) placeWindow(ctx context.Context) error {
 	return err
 }
 
-// interactiveFrameRate 是无头 Worker 的软件 vsync 频率，页面全时按此频率保持前台绘制，与官网页面在 60 Hz 显示器上相同
+// interactiveFrameRate 是无头 Worker 的软件 vsync 频率，页面全时按 60 Hz 保持 vsync 与 rAF，与官网页面在 60 Hz 显示器上相同
 const interactiveFrameRate = 60
 
 // idleMinimizeDelay 为无头 Worker 最后一次界面操作后发出 memory-pressure 的空闲时长，与 SpiderMonkey 后端的空闲收缩 GC 相同
 const idleMinimizeDelay = 5 * time.Minute
 
+// idleRenderSuspendDelay 为无头 Worker 在全部界面操作、流式请求与回答后阅读模拟结束后，暂停底层图层光栅化前的空闲缓冲时长
+var idleRenderSuspendDelay = 30 * time.Second
+
 // readyMinimizeDelay 为无头 Worker 就绪后发出一次 memory-pressure 的延迟，回收浏览器启动与首次载入留下的渲染目标与 GC 垃圾
 const readyMinimizeDelay = 2 * time.Second
+
+const (
+	// suspendRenderingExpression 仅关闭无头标签页的底层图层光栅化与合成，不改 gfx.display.frame-rate-divisor、visibilityState、焦点或 rAF 频率
+	suspendRenderingExpression = "for (const tab of gBrowser.tabs) { if (tab.linkedBrowser) tab.linkedBrowser.renderLayers = false; }"
+	// resumeRenderingExpression 在界面操作前恢复当前选中标签页的图层绘制，使可信指针与页面交互按前台可见标签页执行
+	resumeRenderingExpression = "gBrowser.selectedBrowser.renderLayers = true"
+)
+
+func (worker *Worker) evaluateChrome(ctx context.Context, expression string) (map[string]any, error) {
+	if worker.evalChrome != nil {
+		return worker.evalChrome(ctx, expression)
+	}
+	return worker.chromeEvaluate(ctx, expression)
+}
+
+// suspendRendering 在无头 Worker 彻底空闲（无界面操作、无活跃请求且未关闭）后关闭底层图层光栅化，降低 SWGL 空载 CPU 占用
+func (worker *Worker) suspendRendering() {
+	worker.mu.Lock()
+	busy := worker.closed || len(worker.tabs) > 0
+	worker.mu.Unlock()
+	if busy {
+		return
+	}
+	worker.frameMu.Lock()
+	defer worker.frameMu.Unlock()
+	if worker.frameBoosts > 0 || worker.renderSuspended {
+		return
+	}
+	worker.mu.Lock()
+	busy = worker.closed || len(worker.tabs) > 0
+	worker.mu.Unlock()
+	if busy {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := worker.evaluateChrome(ctx, suspendRenderingExpression); err != nil {
+		slog.Warn("Camoufox 空闲暂停图层绘制失败", "error", err)
+		return
+	}
+	worker.renderSuspended = true
+}
+
+// scheduleIdleRender 在活跃请求全部结束后若已无界面操作，重新启动空闲停绘倒计时
+func (worker *Worker) scheduleIdleRender() {
+	if !worker.options.Headless || worker.options.liveView {
+		return
+	}
+	worker.frameMu.Lock()
+	defer worker.frameMu.Unlock()
+	if worker.frameBoosts == 0 && !worker.renderSuspended && worker.idleRender != nil {
+		worker.idleRender.Reset(idleRenderSuspendDelay)
+	}
+}
 
 // minimizeMemory 在没有进行中的界面操作时发出 memory-pressure heap-minimize，各进程回收 GC 堆与软件 WebRender 的渲染缓存
 func (worker *Worker) minimizeMemory() {
@@ -265,19 +329,37 @@ func (worker *Worker) minimizeMemory() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := worker.chromeEvaluate(ctx, "Services.obs.notifyObservers(null, 'memory-pressure', 'heap-minimize')"); err != nil {
+	if _, err := worker.evaluateChrome(ctx, "Services.obs.notifyObservers(null, 'memory-pressure', 'heap-minimize')"); err != nil {
 		slog.Warn("Camoufox 空闲回收内存失败", "error", err)
 	}
 }
 
-// boostFrames 在界面操作期间标记 frameBoosts 计数并重置空闲 GC 计时器，全时保持 60 Hz 与 renderLayers = true
-func (worker *Worker) boostFrames(_ context.Context) (func(), error) {
+// boostFrames 在界面操作期间确保当前标签页恢复图层绘制、标记 frameBoosts 计数并暂停空闲计时器；全时保持 60 Hz vsync 不变
+func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 	if !worker.options.Headless || worker.options.liveView {
 		return func() {}, nil
 	}
 	worker.frameMu.Lock()
-	if worker.frameBoosts == 0 && worker.idle != nil {
+	if worker.idle != nil {
 		worker.idle.Stop()
+	}
+	if worker.idleRender != nil {
+		worker.idleRender.Stop()
+	}
+	if worker.renderSuspended {
+		if _, err := worker.evaluateChrome(ctx, resumeRenderingExpression); err != nil {
+			if worker.frameBoosts == 0 {
+				if worker.idle != nil {
+					worker.idle.Reset(idleMinimizeDelay)
+				}
+				if worker.idleRender != nil {
+					worker.idleRender.Reset(idleRenderSuspendDelay)
+				}
+			}
+			worker.frameMu.Unlock()
+			return nil, fmt.Errorf("恢复 Camoufox 图层绘制: %w", err)
+		}
+		worker.renderSuspended = false
 	}
 	worker.frameBoosts++
 	worker.frameMu.Unlock()
@@ -287,8 +369,13 @@ func (worker *Worker) boostFrames(_ context.Context) (func(), error) {
 			worker.frameMu.Lock()
 			defer worker.frameMu.Unlock()
 			worker.frameBoosts--
-			if worker.frameBoosts == 0 && worker.idle != nil {
-				worker.idle.Reset(idleMinimizeDelay)
+			if worker.frameBoosts == 0 {
+				if worker.idle != nil {
+					worker.idle.Reset(idleMinimizeDelay)
+				}
+				if worker.idleRender != nil {
+					worker.idleRender.Reset(idleRenderSuspendDelay)
+				}
 			}
 		})
 	}, nil
@@ -439,6 +526,11 @@ func (worker *Worker) Reload(ctx context.Context) error {
 	options.StartupProgress = nil
 	worker.lockInput()
 	defer worker.inputMu.Unlock()
+	unboost, err := worker.boostFrames(ctx)
+	if err != nil {
+		return err
+	}
+	defer unboost()
 	worker.mu.Lock()
 	contextID := worker.contextID
 	needNewTab := len(worker.tabs) > 0 || len(worker.chats) > 1
@@ -547,11 +639,15 @@ func (worker *Worker) finishRequest(contextID string) {
 	if closing && worker.selected == contextID {
 		worker.selected = ""
 	}
+	allIdle := len(worker.tabs) == 0 && !worker.closed
 	worker.mu.Unlock()
 	if closing {
 		if err := worker.closeTab(contextID); err != nil {
 			slog.Warn("关闭已替换的 Camoufox 标签页失败", "context", contextID, "error", err)
 		}
+	}
+	if allIdle {
+		worker.scheduleIdleRender()
 	}
 }
 
@@ -584,6 +680,11 @@ func (worker *Worker) Proof(ctx context.Context, digest string, prompt string) (
 	lockStarted := time.Now()
 	worker.lockInput()
 	defer worker.inputMu.Unlock()
+	unboost, err := worker.boostFrames(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unboost()
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	locked := time.Now()
@@ -704,12 +805,17 @@ func (worker *Worker) shutdown() error {
 		}
 	}
 	worker.mu.Unlock()
+	worker.frameMu.Lock()
 	if worker.idle != nil {
 		worker.idle.Stop()
+	}
+	if worker.idleRender != nil {
+		worker.idleRender.Stop()
 	}
 	if worker.settle != nil {
 		worker.settle.Stop()
 	}
+	worker.frameMu.Unlock()
 	if client != nil && connection != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		for _, contextID := range contexts {

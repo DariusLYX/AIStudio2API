@@ -39,6 +39,9 @@ const driveResumableUploadURL = "https://www.googleapis.com/upload/drive/v3/file
 const driveUploadChunkSize = 8 << 20
 const driveCleanupTimeout = 5 * time.Second
 
+// driveBindTimeout 是单个内联附件上传完成后写入账户缓存绑定的最长耗时
+const driveBindTimeout = 5 * time.Second
+
 // UploadRequest 表示一次 Drive 文件上传
 type UploadRequest struct {
 	AccountID string
@@ -1216,29 +1219,34 @@ func (s *PooledService) UploadInlineMediaToLease(
 				resultChannel <- uploadResult{index: index, file: file, err: err}
 			}(index, job)
 		}
-		results := make([]uploadResult, len(pending))
+		errs := make([]error, len(pending))
 		for range pending {
 			result := <-resultChannel
-			results[result.index] = result
 			if result.err != nil {
+				errs[result.index] = result.err
 				cancelUploads()
-			}
-		}
-		cancelUploads()
-		var failures GroupedErrors
-		for index, result := range results {
-			if result.err != nil {
-				failures.Add("", result.err)
 				continue
 			}
-			job := pending[index]
-			if bindErr := target.bindInlineMedia(targetCtx, result.file, job.key, int64(len(job.blob.Data))); bindErr != nil {
+			job := pending[result.index]
+			// 每上传完成一个附件即刻写入当前账户缓存；使用去取消的短超时上下文，避免客户端中途取消导致已上传的 Drive 文件被丢弃重传
+			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(targetCtx), driveBindTimeout)
+			bindErr := target.bindInlineMedia(bindCtx, result.file, job.key, int64(len(job.blob.Data)))
+			cancelBind()
+			if bindErr != nil {
 				temporary.copies = append(temporary.copies, temporaryDriveCopy{id: result.file.ID, token: token})
-				failures.Add("", bindErr)
+				errs[result.index] = bindErr
+				cancelUploads()
 				continue
 			}
 			files[job.key] = result.file
 			used = append(used, result.file.ID)
+		}
+		cancelUploads()
+		var failures GroupedErrors
+		for _, itemErr := range errs {
+			if itemErr != nil {
+				failures.Add("", itemErr)
+			}
 		}
 		uploadErr = failures.Join(nil)
 	}
