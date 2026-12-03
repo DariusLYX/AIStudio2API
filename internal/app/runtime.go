@@ -3544,7 +3544,7 @@ func retryableGenerateAccountError(ctx context.Context, err error) bool {
 		return false
 	}
 	return rpcError.StatusCode == http.StatusUnauthorized || rpcError.StatusCode == http.StatusForbidden || rpcError.StatusCode == http.StatusNotFound ||
-		rpcError.StatusCode == http.StatusTooManyRequests || rpcError.StatusCode >= http.StatusInternalServerError
+		rpcError.StatusCode == http.StatusTooManyRequests || (rpcError.StatusCode >= http.StatusInternalServerError && rpcError.StatusCode != http.StatusServiceUnavailable)
 }
 
 func (service *trackedService) lifecycleRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {

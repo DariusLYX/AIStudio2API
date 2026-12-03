@@ -1045,7 +1045,7 @@ func retryableAccountError(err error) bool {
 		return false
 	}
 	return rpcError.StatusCode == http.StatusUnauthorized || rpcError.StatusCode == http.StatusForbidden ||
-		rpcError.StatusCode == http.StatusTooManyRequests || rpcError.StatusCode >= http.StatusInternalServerError
+		rpcError.StatusCode == http.StatusTooManyRequests || (rpcError.StatusCode >= http.StatusInternalServerError && rpcError.StatusCode != http.StatusServiceUnavailable)
 }
 
 // forwardEventsWithLease 转发事件并在结束或取消时释放账户租约
