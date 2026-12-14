@@ -83,12 +83,13 @@ func TestUploadInlineMediaPersistsCompletedFileOnCancel(t *testing.T) {
 	client := NewClient(ClientOptions{Transport: fake})
 	service := &PooledService{client: client, pool: pool}
 
-	// 使用超过首轮异步内联阈值（6 MiB）的两张大附件以走同步并发 Drive 上传路径
+	// 使用单张超过首轮异步内联阈值（inlineAsyncDriveImageMaxBytes）的两张大附件，确保首轮与重试单张未命中时均走同步 Drive 上传路径
+	largeSize := int(inlineAsyncDriveImageMaxBytes) + 1
 	contents := []Content{{
 		Role: RoleUser,
 		Parts: []Part{
-			{DisplayName: "first.jpg", InlineData: NewBlob("image/jpeg", bytes.Repeat([]byte("A"), 4<<20))},
-			{DisplayName: "second.jpg", InlineData: NewBlob("image/jpeg", bytes.Repeat([]byte("B"), 4<<20))},
+			{DisplayName: "first.jpg", InlineData: NewBlob("image/jpeg", bytes.Repeat([]byte("A"), largeSize))},
+			{DisplayName: "second.jpg", InlineData: NewBlob("image/jpeg", bytes.Repeat([]byte("B"), largeSize))},
 		},
 	}}
 
