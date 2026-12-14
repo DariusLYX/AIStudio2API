@@ -11,14 +11,19 @@ const props = defineProps<{
   help: string
   details: { label: string; value: string; tone?: string | undefined }[]
   delta?:
-    | { text: string; tone: 'good' | 'bad' | 'neutral'; direction: 'up' | 'down'; help: string }
+    | {
+        text: string
+        tone: 'good' | 'bad' | 'neutral'
+        direction: 'up' | 'down' | null
+        help: string
+      }
     | undefined
   spark: number[]
   color: string
   tone?: string | undefined
 }>()
 
-// sparkPath 把序列归一化为 100×28 的折线路径
+// sparkPath 把序列归一化到 100×28 视口，上下各留 2 px 防描边裁切
 const sparkPath = computed(() => {
   const values = props.spark
   if (values.length < 2) return ''
@@ -56,7 +61,7 @@ const deltaClass = computed(() => {
         class="ml-auto flex shrink-0 items-center tabular-nums"
         :class="deltaClass"
       >
-        <UiIcon :name="delta.direction" :size="12" />{{ delta.text }}
+        <UiIcon v-if="delta.direction" :name="delta.direction" :size="12" />{{ delta.text }}
         <span class="sr-only">{{ delta.help }}</span>
       </span>
     </div>

@@ -9,20 +9,21 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// dispatchQueue 按到达先后记录正在取号的请求，可用账户重叠的同条件请求按到达先后取用共同的账户
+// dispatchQueue 按到达先后协调取号请求，可用账户重叠的同条件请求按 FIFO 取用共同账户
+// mu 保护 waiters 切片及各 dispatchWaiter.starting 字段
 type dispatchQueue struct {
 	mu      sync.Mutex
 	waiters []*dispatchWaiter
 }
 
-// dispatchWaiter 表示一个正在取号的请求
+// dispatchWaiter 表示一个正在取号的请求，wake 为缓冲 1 的唤醒通道以合并重复信号
 type dispatchWaiter struct {
 	// key 是请求的模型、方法、能力、资源与是否只用 Playground，相同时请求可以互相替代
 	key string
 	// accounts 是请求按指定账户、API key 与模型绑定收窄后可用的账户，nil 表示全部账户
 	accounts []string
 	wake     chan struct{}
-	// starting 表示请求已取得账户、正在等它的 Worker 启动，排在后面的请求不必等它
+	// starting 表示请求已取得账户、正在等它的 Worker 启动，排在后面的请求不必等它（受 queue.mu 保护）
 	starting bool
 }
 
@@ -57,7 +58,7 @@ func (queue *dispatchQueue) turn(waiter *dispatchWaiter) (reserved map[string]st
 	return queue.turnLocked(waiter)
 }
 
-// turnLocked 收集排在前面、条件相同、不在等 Worker 启动且可用账户与请求重叠的请求的账户
+// turnLocked 收集排在前面、条件相同、未在等 Worker 启动且账户重叠的请求所占账户，调用方须持有 queue.mu
 func (queue *dispatchQueue) turnLocked(waiter *dispatchWaiter) (map[string]struct{}, bool) {
 	var reserved map[string]struct{}
 	for _, ahead := range queue.waiters {
@@ -120,14 +121,44 @@ func (queue *dispatchQueue) wakeHeads() {
 	queue.wakeTurnLocked("")
 }
 
-// wakeTurnLocked 唤醒条件为 key 的请求中轮到取号的请求，key 为空时唤醒全部条件
+// wakeTurnLocked 唤醒条件为 key（为空表示全部条件）且轮到取号的请求，调用方须持有 queue.mu
+// 按队列顺序单遍扫描，判定结果与逐个调用 turnLocked 一致
 func (queue *dispatchQueue) wakeTurnLocked(key string) {
+	// claim 按条件记录排在前面、不在等 Worker 启动的请求：anyAccount 表示其中有请求可用全部账户，reserved 是其余请求可用的账户
+	type claim struct {
+		anyAccount bool
+		reserved   map[string]struct{}
+	}
+	claims := make(map[string]*claim)
 	for _, waiter := range queue.waiters {
 		if waiter.starting || key != "" && waiter.key != key {
 			continue
 		}
-		if _, ok := queue.turnLocked(waiter); ok {
+		ahead := claims[waiter.key]
+		if ahead == nil {
+			ahead = &claim{}
+			claims[waiter.key] = ahead
+		}
+		switch {
+		case waiter.accounts != nil && len(waiter.accounts) == 0:
 			waiter.signal()
+		case ahead.anyAccount:
+		case waiter.accounts == nil:
+			waiter.signal()
+			ahead.anyAccount = true
+		default:
+			if slices.ContainsFunc(waiter.accounts, func(accountID string) bool {
+				_, taken := ahead.reserved[accountID]
+				return !taken
+			}) {
+				waiter.signal()
+			}
+			if ahead.reserved == nil {
+				ahead.reserved = make(map[string]struct{}, len(waiter.accounts))
+			}
+			for _, accountID := range waiter.accounts {
+				ahead.reserved[accountID] = struct{}{}
+			}
 		}
 	}
 }

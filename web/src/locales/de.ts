@@ -1,18 +1,17 @@
 import type { TranslationKey } from './zh-CN'
 
-// serverMessages 是服务日志、错误与状态说明的翻译表，与界面文案打包在同一个文件中
-export { default as serverMessages } from '../../../internal/i18n/messages/de.json'
-
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'auth.username': 'Benutzername',
   'auth.password': 'Passwort',
+  'auth.showPassword': 'Anzeigen',
+  'auth.hidePassword': 'Verbergen',
   'auth.login': 'Anmelden',
   'auth.remember': '30 Tage angemeldet bleiben',
   'auth.logout': 'Abmelden',
   'settings.adminAuth': 'Anmeldung für die Konsole verlangen',
   'settings.adminPassword': 'Konsolenpasswort',
   'settings.keepPassword': 'Leer lassen, um es zu behalten',
+  'settings.adminPasswordRequired': 'Zum Aktivieren ein Passwort festlegen',
   'settings.buildNative': 'Build für Anfragen ohne Streaming bevorzugen',
   'settings.nonstreamKeepalive': 'Anfragen ohne Streaming offen halten',
   'settings.fakeStream': 'Simuliertes Streaming',
@@ -36,6 +35,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.stripThoughtSignaturesHelp':
     'Entfernt Denksignaturen aus dem Gesprächsverlauf, bevor die Anfrage upstream gesendet wird, und sendet Funktionsaufrufe mit skip_thought_signature_validator. Die Denkinhalte früherer Runden werden nicht mit den Signaturen an das Modell übergeben, lange Gespräche benötigen dadurch weniger Eingabe-Tokens',
   'app.offline': 'Dienst offline',
+  'app.reconnecting': 'Verbindung getrennt, verbinde neu',
   'app.refresh': 'Daten aktualisieren',
   'app.status': 'Dienststatus',
   'app.start': 'Dienst starten',
@@ -77,6 +77,7 @@ export const messages: Record<TranslationKey, string> = {
   'version.confirm': 'Update bestätigen',
   'version.confirmText':
     'Lädt {version} herunter und startet den Dienst neu. {count} laufende Anfragen werden unterbrochen.',
+  'version.confirmTextIdle': 'Lädt {version} herunter und startet den Dienst neu.',
   'version.downloading': 'Neue Version wird heruntergeladen',
   'version.installing': 'Neue Version wird installiert',
   'version.restarting': 'Dienst wird neu gestartet. Die Seite lädt danach automatisch neu.',
@@ -144,6 +145,8 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.exits': 'Ausgangs-IPs',
   'accounts.exitsTotal': '{count} insgesamt',
   'accounts.exitsShared': '{count} gemeinsam genutzt',
+  'accounts.exitsSharedHelp':
+    'Mehrere Konten nutzen dieselbe Ausgangs-IP. Um sie zu trennen, richten Sie beim Bearbeiten des Kontos einen eigenen Proxy ein.',
   'accounts.exitsFailed': '{count} fehlgeschlagen',
   'accounts.exitsSingle': 'je 1 Konto',
   'accounts.exitsExpand': 'Alle {count} anzeigen',
@@ -230,6 +233,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '{count} ausgewählt',
   'accounts.totalCount': '{count} Konten',
   'accounts.totalCountOne': '1 Konto',
+  'accounts.sort': 'Sortieren',
+  'accounts.sortName': 'Name',
+  'accounts.sortAdded': 'Hinzugefügt',
+  'accounts.sortState': 'Status',
+  'accounts.sortTier': 'Tarif',
+  'accounts.sortClickAgain': 'Erneut klicken: {direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': 'Älteste zuerst',
+  'accounts.sortAddedDesc': 'Neueste zuerst',
+  'accounts.sortStateAsc': 'Handlungsbedarf zuerst',
+  'accounts.sortStateDesc': 'Bereit zuerst',
+  'accounts.sortTierAsc': 'Ultra zuerst',
+  'accounts.sortTierDesc': 'Free zuerst',
+  'accounts.addedDate': 'Hinzugefügt {date}',
   'accounts.bulk': 'Sammelaktionen',
   'accounts.bulkEnabled': '{count} Konten aktiviert, {failed} fehlgeschlagen',
   'accounts.bulkDisabled': '{count} Konten deaktiviert, {failed} fehlgeschlagen',
@@ -323,6 +341,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': 'Antwort',
   'logs.outputTotal': 'Ausgabe',
   'logs.averageSpeed': 'Ø Tempo',
+  'logs.speedWarn.buffered':
+    'Der Upstream hat den Großteil der Ausgabe vorab erzeugt und gebündelt geliefert; über die gesamte Anfragedauer berechnet und daher niedriger als das tatsächliche Ausgabetempo',
+  'logs.speedWarn.stalled':
+    'Nach dem ersten Token trat eine längere Pause auf; enthält die Pausenzeit und ist daher niedriger als das tatsächliche Ausgabetempo',
+  'logs.speedNote.whole_request':
+    'Über die gesamte Zeit vom Versand an den Upstream bis zum letzten Chunk berechnet; enthält die Verarbeitungszeit vor dem ersten Token und ist daher niedriger als das tatsächliche Ausgabetempo',
   'logs.firstToken': 'Erstes Token',
   'logs.firstTokenShort': 'TTFT',
   'logs.details': 'Details',
@@ -492,6 +516,11 @@ export const messages: Record<TranslationKey, string> = {
   'models.knowledgeCutoff': 'Wissensstand',
   'models.pricing': 'Preise',
   'models.paid': 'Kostenpflichtig',
+  'models.noMethods': 'Nicht über die API aufrufbar',
+  'models.noMethodsHelp': 'Der Upstream stellt für dieses Modell keine aufrufbaren Methoden bereit',
+  'models.paidKeyOnly': 'Nur mit kostenpflichtigem API-Key',
+  'models.paidKeyOnlyHelp':
+    'Die offizielle Website bietet dieses Modell nur für kostenpflichtige API-Keys an; dieser Dienst nutzt die Kontoanmeldung und kann es nicht aufrufen',
   'models.hidden': 'In AI Studio verborgen',
   'models.hiddenHelp':
     'AI Studio hat dieses Modell noch nicht veröffentlicht. Der Dienst nimmt es in die Liste auf, sobald bestätigt ist, dass das Konto es nutzen kann, und verwendet die offiziellen Modellangaben, sobald AI Studio es listet.',
@@ -573,12 +602,27 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA ist das Prüfprogramm, das AI Studio vor jeder Generierung ausführt. SpiderMonkey führt es im Dienstprozess ohne Camoufox aus und braucht etwa 150 MB Arbeitsspeicher pro Konto; Camoufox führt es pro Konto in einer im Hintergrund geöffneten AI-Studio-Seite aus, braucht etwa 0,5 GB pro Konto und wird bei der ersten Nutzung heruntergeladen. Die Kontoanmeldung nutzt in beiden Fällen einen Browser',
+  'settings.section.advanced': 'Erweitert',
+  'settings.camoufoxOnlyHint':
+    'Verfügbar, wenn unter „Laufzeit & Kanäle“ das WAA-Backend Camoufox gewählt ist',
+  'settings.camoufoxHeaded': 'Sichtbares Browserfenster',
+  'settings.camoufoxHeadedHelp':
+    'Aktiviert öffnet sich für jedes verwendete Konto ein eigenes Browserfenster, um AI-Studio-Seiten und Unterhaltungen live zu verfolgen und Probleme zu untersuchen; wird ein Fenster geschlossen, bricht die laufende Anfrage dieses Kontos ab. Solange diese Option aktiv ist, nutzt der Dienst die Systemzwischenablage zum Einfügen von Prompts, wodurch kopierte Inhalte überschrieben werden können; wird ein Fenster minimiert, drosselt der Browser die Seite und Anfragen dauern einige Sekunden länger. Deaktiviert laufen die Browser headless im Hintergrund',
+  'settings.camoufoxHeadedNoDisplay':
+    'Dieses Gerät hat keine grafische Oberfläche (z. B. Linux ohne Desktop oder Docker); die Browser laufen trotzdem headless',
+  'settings.camoufoxBrowserMode': 'Browser-Instanzen',
+  'settings.camoufoxBrowserModeHelp':
+    '„Einer pro Konto“ (Standard) öffnet für jedes Konto einen eigenen Browser. „Einen Browser teilen“ führt die Konten voneinander getrennt in einem gemeinsamen Browser aus; ab 3 Konten startet das schneller und braucht weniger Arbeitsspeicher, aber wenn mehrere Anfragen gleichzeitig laufen, sind die Antworten langsamer als bei „Einer pro Konto“. Bei 1 bis 2 Konten ist „Einer pro Konto“ sparsamer',
+  'settings.camoufoxBrowserModeIsolated': 'Einer pro Konto',
+  'settings.camoufoxBrowserModeShared': 'Einen Browser teilen',
+  'settings.camoufoxBrowserModeHeadedNote':
+    'Im Headed-Modus nutzt jedes Konto einen eigenen Browser; diese Einstellung wirkt dann nicht',
   'settings.helpFor': 'Info zu {label}',
   'settings.section.runtime': 'Laufzeit & Kanäle',
   'settings.section.models': 'Modelle & Protokolle',
   'settings.workerCapacity': 'Worker-Kapazität',
   'settings.workerCapacityHelp':
-    'Die Reglerenden legen vorgewärmte Worker und das Spitzenlimit fest: Vorgewärmte Worker sind die beim Start geladenen Konten, das Spitzenlimit ist die Höchstzahl gleichzeitig laufender Worker. Die Camoufox-Startparallelität gibt an, wie viele Worker gleichzeitig kalt starten; die Parallelität pro Konto, wie viele Anfragen ein Konto gleichzeitig ausführt',
+    'Die Reglerenden legen vorgewärmte Worker und das Spitzenlimit fest: Vorgewärmte Worker sind die beim Start geladenen und aktiv gehaltenen Konten (0 deaktiviert das Vorwärmen: Konten starten erst bei Anfragen und schließen nach Leerlauf), das Spitzenlimit ist die Höchstzahl gleichzeitig laufender Worker. Die Camoufox-Startparallelität gibt an, wie viele Worker gleichzeitig kalt starten; die Parallelität pro Konto, wie viele Anfragen ein Konto gleichzeitig ausführt',
   'settings.capacitySummary': 'Bis zu {requests} gleichzeitige Anfragen über {accounts} Konten',
   'settings.capacitySummaryOne': 'Bis zu {requests} gleichzeitige Anfragen über 1 Konto',
   'settings.accountOrderDrag': '{account} zum Sortieren ziehen',
@@ -874,6 +918,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.openPrompt': '{title} öffnen',
   'pg.historyNoMatch': 'Keine Prompts entsprechen Ihrer Suche',
   'pg.historyEmpty': 'Sie haben noch keine Prompts.',
+  'pg.historyLoadFailed': 'Prompts konnten nicht geladen werden',
   'pg.historyLoading': 'Ihre Unterhaltungen werden geladen.',
   'pg.historyLoadingMore': 'Weitere werden geladen …',
   'pg.historyPreviousPage': 'Vorherige Seite',
@@ -1012,6 +1057,13 @@ export const messages: Record<TranslationKey, string> = {
   'pg.liveLocked': 'Leeren Sie den Chat, um einen neuen Stream zu starten',
   'pg.liveSystemLocked':
     'Systemanweisungen können während eines aktiven Streams nicht geändert werden',
+  'pg.liveProactiveVideo': 'Proaktives Video',
+  'pg.liveUpdateSession': 'Sitzung aktualisieren',
+  'pg.liveInstructionsUpdated': 'Systemanweisungen der Sitzung aktualisiert',
+  'pg.liveInstructionsUpdateFailed':
+    'Systemanweisungen der Sitzung konnten nicht aktualisiert werden',
+  'pg.liveToolsUpdated': 'Tools der Sitzung aktualisiert',
+  'pg.liveToolsUpdateFailed': 'Tools der Sitzung konnten nicht aktualisiert werden',
   'pg.liveModelLocked': 'Das Modell kann während einer laufenden Sitzung nicht geändert werden',
   'pg.liveVoiceTip': 'Stimme des Modells auswählen',
   'pg.liveMediaLow': 'Niedrig (66 Tokens / Bild)',
@@ -1191,13 +1243,11 @@ export const messages: Record<TranslationKey, string> = {
   'pg.createVoice': 'Neue Stimme erstellen',
   'pg.previousVoices': 'Vorherige Stimmen',
   'pg.nextVoices': 'Nächste Stimmen',
-  'pg.createVoiceTitle': 'Neue Stimme erstellen',
+  'pg.createVoiceTitle': 'Stimme erstellen',
   'pg.voiceDesignDetail':
-    'Beschreiben Sie die gewünschte Stimme in Worten: Alter, Klangfarbe, Akzent, Sprechtempo. Die Stimme wird aus der Beschreibung erzeugt.',
+    'Beschreiben Sie die gewünschte Stimme in Worten: Alter, Klangfarbe, Akzent, Sprechtempo, und erzeugen Sie sie aus Text.',
   'pg.voiceReplicationDetail':
     'Kopieren Sie eine Stimme aus einer kurzen Aufnahme. Laden Sie eine Probe hoch oder nehmen Sie sie auf und bestätigen Sie dann, dass es Ihre eigene Stimme ist.',
-  'pg.voiceReplicationUnavailable':
-    'Voice Replication ist nur im kostenpflichtigen Tarif von AI Studio verfügbar; dieser Dienst unterstützt es nicht',
   'pg.voiceNameLabel': 'Stimme benennen',
   'pg.voiceNameMissing': 'Geben Sie einen Namen für die Stimme ein',
   'pg.describeVoice': 'Stimme beschreiben',
@@ -1207,10 +1257,9 @@ export const messages: Record<TranslationKey, string> = {
   'pg.generateVoice': 'Stimme erzeugen',
   'pg.regenerateVoice': 'Neu erzeugen',
   'pg.generatingVoice': 'Wird erzeugt…',
-  'pg.generatingTakes': '3 Versionen der Stimme werden erzeugt…',
+  'pg.generatingTakes': '3 Stimmoptionen werden erzeugt…',
   'pg.takesPlaceholder': 'Hier erscheinen drei Versionen zum Anhören.',
-  'pg.pickFavorite': 'Wählen Sie Ihre Lieblingsversion',
-  'pg.takeBase': 'Basiert auf der vordefinierten Stimme {voice}',
+  'pg.pickFavorite': 'Wählen Sie Ihren Favoriten',
   'pg.playingTake': 'Wird abgespielt…',
   'pg.playTake': 'Diese Version abspielen',
   'pg.voiceReady': '{name} ist bereit',
@@ -1219,6 +1268,68 @@ export const messages: Record<TranslationKey, string> = {
   'pg.useVoice': 'Stimme verwenden',
   'pg.copyVoiceID': 'Stimmen-ID kopieren',
   'pg.createAnotherVoice': 'Weitere Stimme erstellen',
+  'pg.createVoiceDesignTitle': 'Stimme erstellen · Voice Design',
+  'pg.createVoiceRemixTitle': 'Stimme erstellen · {name} remixen',
+  'pg.createVoiceReplicaTitle': 'Stimme erstellen · Voice Replication',
+  'pg.chooseAnotherMethod': 'Andere Methode wählen',
+  'pg.backToOptions': 'Zurück zu den Optionen',
+  'pg.voiceNamePlaceholder': 'z. B. Nachtsprecher',
+  'pg.describeVoiceAria': 'Stimmcharakter beschreiben',
+  'pg.remixVoice': 'Stimme remixen',
+  'pg.remixVoiceHint':
+    'Von einer vorhandenen Stimme ausgehen und beschreiben, wie sie sich ändern soll',
+  'pg.remixingBase': 'Basisstimme für den Remix:',
+  'pg.clearBaseVoice': 'Basisstimme entfernen',
+  'pg.improvePrompt': 'Meinen Prompt verbessern',
+  'pg.improvingPrompt': 'Wird verbessert…',
+  'pg.improvePromptHint': 'Prompt umschreiben und für das Modell aufbereiten',
+  'pg.improvePromptFailed': 'Prompt konnte nicht verbessert werden: {detail}',
+  'pg.generateVoiceFailed': 'Stimme konnte nicht erzeugt werden: {detail}',
+  'pg.previewFailed':
+    'Die Hörproben der Stimme konnten nicht erzeugt werden. Versuchen Sie es erneut.',
+  'pg.auditionOptions': 'Optionen anhören',
+  'pg.takeReady': 'Bereit zum Abspielen',
+  'pg.replicaNamePlaceholder': 'z. B. Meine replizierte Stimme',
+  'pg.replicaSampleTitle': '1 · Stimmprobe hinzufügen',
+  'pg.replicaSampleDetail':
+    'Am besten eignen sich zwanzig Sekunden natürliches Sprechen: eine Geschichte, kein monotoner Text.',
+  'pg.replicaScriptCaption': 'Beispieltext zum Vorlesen',
+  'pg.replicaScript':
+    '„Der Leuchtturmwärter betrachtete den silbernen Horizont, während sich der Morgennebel langsam über der stillen Bucht lichtete. Jede Welle trug einen vertrauten Rhythmus in sich, gleichmäßig und ruhig, und erinnerte ihn daran, dass das Meer selbst nach dem heftigsten Sturm stets seinen Frieden findet.“',
+  'pg.recordVoice': 'Stimme aufnehmen',
+  'pg.recordingTimed': 'Aufnahme läuft… {time} / 0:20 empfohlen',
+  'pg.recordingTime': 'Aufnahme läuft… {time}',
+  'pg.recordedSample': 'Aufgenommene Probe',
+  'pg.removeSample': 'Probe entfernen',
+  'pg.replicaVerifyTitle': '2 · Bestätigen, dass Sie es sind',
+  'pg.replicaVerifyDetail':
+    'Nachdem Sie eine Probe hinzugefügt haben, lesen Sie einen kurzen Satz vor, um zu bestätigen, dass die Stimme Ihre eigene ist.',
+  'pg.replicaConsent':
+    '„Ich bin der Inhaber dieser Stimme und willige ein, dass Google diese Stimme zum Erstellen eines synthetischen Stimmmodells verwendet.“',
+  'pg.recordVerification': 'Bestätigung aufnehmen',
+  'pg.verificationRecorded': 'Bestätigung aufgenommen',
+  'pg.removeVerification': 'Bestätigung entfernen',
+  'pg.startOver': 'Neu beginnen',
+  'pg.replicateVoice': 'Stimme replizieren',
+  'pg.replicatingVoice': 'Stimme wird repliziert…',
+  'pg.replicaAnalyzing': 'Probe wird analysiert und Stimme repliziert…',
+  'pg.replicaReady': 'Bereit, Ihre Stimme zu replizieren',
+  'pg.replicaNameFirst': 'Benennen Sie die Stimme, um fortzufahren',
+  'pg.replicaMicUnavailable': 'Mikrofon nicht verfügbar',
+  'pg.replicaWaitVerify': 'Bereit für die Bestätigung…',
+  'pg.replicaWaitSample': 'Warten auf Stimmprobe…',
+  'pg.replicaChecklistSample': 'Stimmprobe',
+  'pg.replicaChecklistVerification': 'Bestätigung',
+  'pg.replicaResultDetail':
+    'Hören Sie sie unten an und verwenden Sie sie dann für die Spracherzeugung. Sie ist bereits in Ihrer Stimmbibliothek gespeichert.',
+  'pg.playPreview': 'Vorschau abspielen',
+  'pg.pausePreview': 'Vorschau pausieren',
+  'pg.replicaFailed':
+    'Die Stimme konnte nicht repliziert werden. Prüfen Sie die Stimmprobe und die Einverständnisaufnahme.',
+  'pg.mic.missing': 'Kein Mikrofon gefunden. Schließen Sie zum Aufnehmen ein Mikrofon an.',
+  'pg.mic.denied': 'Erlauben Sie zum Aufnehmen den Mikrofonzugriff in den Browsereinstellungen.',
+  'pg.mic.failed':
+    'Prüfen Sie die Mikrofonberechtigungen oder schließen Sie andere Apps, die das Mikrofon verwenden, und versuchen Sie es dann erneut.',
   'pg.customVoices': 'Eigene Stimmen',
   'pg.newVoice': 'Neue Stimme',
   'pg.deleteVoice': 'Stimme löschen',
@@ -1346,8 +1457,6 @@ export const messages: Record<TranslationKey, string> = {
     'z. B. Der vorherige Sprecher hat gerade eine lange Geschichte beendet …',
   'pg.seek': 'Wiedergabeposition',
   'pg.protocolUnsupported': 'Mit {protocol} nicht verfügbar',
-  'pg.videoDownloadUnreachable':
-    'Die Anfrage zum Video-Download konnte den Dienst nicht erreichen: {detail}',
   'pg.alreadyNewChat': 'Bereits in einem neuen Chat',
   'pg.aspectRatio': 'Seitenverhältnis',
   'pg.videoDurationSeconds': 'Videodauer in Sekunden',
@@ -2145,6 +2254,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.unsavedCountOne': '{count} nicht gespeicherte Änderung',
   'settings.leaveUnsaved':
     'Es gibt nicht gespeicherte Einstellungen. Seite verlassen und Änderungen verwerfen?',
+  'settings.leaveConfirm': 'Verwerfen und verlassen',
   'settings.discard': 'Verwerfen',
   'settings.autoStart': 'Generierungsdienst automatisch starten',
   'settings.autoStartHelp': 'Startet den Generierungsdienst, sobald das Verwaltungsprogramm läuft.',
@@ -2170,7 +2280,17 @@ export const messages: Record<TranslationKey, string> = {
   'settings.selectionClear': 'Auswahl aufheben',
   'settings.buildChatModels': 'Build-Chatmodelle',
   'settings.buildChatModelsHelp':
-    'Stellt in der API für jedes im Build-Chatbereich wählbare Modell eine -build-Variante bereit. Der Build-Programmierassistent antwortet mit seinem eigenen System-Prompt, die Nutzung zählt zum Build-Chat-Kontingent. Konten, die -build-Modelle genutzt haben, wurden von Google bereits gesammelt für AI Studio gesperrt',
+    'Stellt in der API für jedes im Build-Chatbereich wählbare Modell eine -build-Variante bereit. Der Build-Programmierassistent antwortet mit seinem eigenen System-Prompt, die Nutzung zählt zum Build-Chat-Kontingent',
+  'settings.buildChatProtocol': 'Build-Chatprotokoll',
+  'settings.buildChatProtocolHelp':
+    'Automatisch folgt dem Vorgehen der offiziellen Website für das Konto. Hat die offizielle Website vollständig auf das neue Protokoll umgestellt, der Dienst fragt aber noch mit dem alten an, wählen Sie das neue Protokoll',
+  'settings.buildChatProtocolAuto': 'Automatisch (wie die offizielle Website)',
+  'settings.buildChatProtocolAgency': 'Neues Protokoll',
+  'settings.buildChatProtocolLegacy': 'Altes Protokoll',
+  'settings.buildChatAccounts': 'Eigene Konten für Build-Chat',
+  'settings.buildChatAccountsHelp':
+    'Ausgewählte Konten beantworten nur -build-Modelle, andere Modelle verwenden sie nicht mehr. Konten, die -build-Modelle nutzen, können von Google eingeschränkt werden; so bleiben sie von den täglich genutzten Konten getrennt',
+  'settings.buildChatAccountsNone': 'Keine Trennung, alle Konten gemeinsam',
   'settings.generateContentAccounts': 'Alte Sendeweise für migrierte Konten',
   'settings.generateContentAccountsHelp':
     'Google lässt Gemini 4 und weitere Modelle mancher Konten als Hintergrundaufgabe antworten; dieser Dienst sendet wie AI Studio. Ausgewählte Konten senden Anfragen an diese Modelle wie vor der Migration; noch nicht migrierte Konten können vorab ausgewählt werden',
@@ -2237,7 +2357,7 @@ export const messages: Record<TranslationKey, string> = {
     'Zum Vergleich: p95 des ersten Tokens von {model} in den letzten 24 h: {seconds} s',
   'settings.firstEventHedgeModels': 'Modelle mit Ersatzanfrage',
   'settings.firstEventHedgeModelsHelp':
-    'Eine Ersatzanfrage zählt auch bei Abbruch als eine Anfrage. Nur gemini-4-argon auf Ultra-Konten hat ein Token-Kontingent; andere Modelle haben Anfragekontingente und werden nicht empfohlen',
+    'Eine Ersatzanfrage zählt auch bei Abbruch als eine Anfrage, dadurch ist das Kontingent schneller aufgebraucht',
   'settings.environmentLocked': 'Durch die Umgebungsvariable {key} festgelegt; hier nicht änderbar',
   'settings.proxyHelp':
     'HTTP-, HTTPS- oder SOCKS5-Proxy. Mehrere durch Kommas getrennt bilden einen Pool; leer nutzt den Systemproxy',
@@ -2447,6 +2567,8 @@ export const messages: Record<TranslationKey, string> = {
     'Noch keine Konten. Nach dem Hinzufügen zeigt diese Ansicht, wie viele Konten jedem Modell heute noch zur Verfügung stehen',
   'quota.pairsFailed': 'Heutige Nutzung konnte nicht geladen werden: {detail}',
   'quota.showQuotaDay': 'Zeitraum dieser Seite auf den Kontingenttag setzen',
+  'app.panelCrashed':
+    'Auf dieser Seite ist ein Fehler aufgetreten. Wechseln Sie die Seite oder laden Sie den Browser neu und versuchen Sie es erneut',
   'app.panelLoading': 'Seite wird geladen',
   'app.panelFailed':
     'Die Seite konnte nicht geladen werden. Laden Sie den Browser neu und versuchen Sie es erneut',
@@ -2516,6 +2638,7 @@ export const messages: Record<TranslationKey, string> = {
     'Ruft mit dem aktuellen Schlüssel die Modellliste ab und sendet dann die kürzeste Chat-Anfrage an das gewählte Modell',
   'access.testModel': 'Testmodell',
   'access.testRun': 'Testanfrage senden',
+  'access.testNeedService': 'Starten Sie zuerst den Dienst',
   'access.testModels': '{count} Modelle zurückgegeben',
   'access.testReply': 'Antwort des Modells: {text}',
   'access.testEmptyReply': 'Anfrage erfolgreich; das Modell hat keinen Text zurückgegeben',
@@ -2535,6 +2658,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.importMagpie': 'In Magpie importieren',
   'access.importHelp':
     'Die App muss auf diesem Computer installiert sein; den Import in der App bestätigen',
+  'access.or': 'oder',
+  'access.orManual': 'Oder manuell einrichten',
   'access.dockerNote':
     '{name} in Docker erreicht die Loopback-Adresse dieses Computers nicht: Den Host in der URL durch host.docker.internal ersetzen und in den Einstellungen den Host der Listen-Adresse auf 0.0.0.0 ändern',
   'access.client.claude':
@@ -2564,34 +2689,53 @@ export const messages: Record<TranslationKey, string> = {
     'API-Gateway und Verteilsystem, mit einem Kanal für das gewählte Protokoll',
   'access.step.envRun': 'Umgebungsvariablen im Terminal setzen und {name} starten',
   'access.step.settingsFile':
-    'Oder Folgendes in die Einstellungsdatei aufnehmen und {name} danach direkt starten',
+    'Folgendes in die Einstellungsdatei aufnehmen und {name} danach direkt starten',
   'access.step.configFile': 'Folgendes in die Konfigurationsdatei von {name} aufnehmen',
   'access.step.keyRun': 'Schlüsselvariable im Terminal setzen und {name} starten',
   'access.step.ompSearch': 'In config.yml die Rolle Websuche dem Gemini-Anbieter zuweisen',
-  'access.step.patchFile': 'Folgenden Inhalt als Patch-Datei speichern',
-  'access.step.magpieImport': 'Oder im Terminal importieren',
+  'access.step.patchFile': 'Folgenden Inhalt als globale Patch-Datei speichern',
+  'access.step.magpieImport': 'Folgenden Befehl im Terminal zum Importieren ausführen',
   'access.step.magpieManual':
-    'Zum manuellen Hinzufügen in {name} unter Providers „Add provider“ und dann „Custom provider“ wählen und diese Felder ausfüllen',
+    'In {name} unter „Providers → Add provider → Custom provider“ die Felder unten ausfüllen (die letzten drei Protokolle stehen unter „More endpoints“)',
   'access.step.cherry':
-    'Unter „Einstellungen → Modelldienst“ einen Anbieter mit den Feldern unten hinzufügen und dann die gewünschten Modelle aus seiner Modellliste hinzufügen',
+    'Unter „Einstellungen → Modelldienst“ auf „Benutzerdefinierten Anbieter hinzufügen“ klicken, unter „Endpunkteinstellungen“ (OpenAI-Antworten und Google Gemini unter „Weitere Optionen“) die Felder unten ausfüllen, speichern und dann die gewünschten Modelle hinzufügen',
   'access.step.sillytavern':
     'Im Bereich „API-Verbindungen“ die Felder unten auswählen oder ausfüllen und dann auf „Verbinden“ klicken',
+  'access.step.sillytavernGemini':
+    'Im Bereich „API-Verbindungen“ die Optionen unten wählen, „Reverse-Proxy“ aufklappen, URL und Passwort eintragen, dann auf „Verbinden“ klicken und den Dialog bestätigen',
+  'access.step.sillytavernModel': 'Nach dem Verbinden das Modell unten auswählen',
   'access.step.openWebui':
-    'Unter „Admin-Bereich → Einstellungen → Verbindungen“ bei OpenAI API eine Verbindung mit den Feldern unten hinzufügen',
+    'Unter „Admin-Bereich → Einstellungen → Verbindungen“ auf „+“ klicken, den passenden „OpenAI-kompatibel“-Verbindungstyp wählen und die Felder unten ausfüllen',
   'access.step.dockerEnv': 'Bei einer Docker-Bereitstellung geht es auch über Umgebungsvariablen',
   'access.step.lobechat':
     'Unter „Einstellungen → KI-Dienstanbieter“ den unten genannten Anbieter öffnen, die Felder ausfüllen und ihn aktivieren',
   'access.step.newApi':
-    'Unter „Channels“ auf „Create Channel“ klicken, den Anbieter wählen und die Felder unten ausfüllen',
-  'access.field.cherryType': 'Anbietertyp',
+    'Unter „Channels“ auf „Create Channel“ klicken, den Anbieter wählen und die Felder unten ausfüllen (Modelle lassen sich über „Fetch from Upstream“ abrufen; auf einer neuen Instanz schlagen Modelle ohne Preis fehl, bis „Self-Use Mode“ aktiviert oder ein Preis konfiguriert ist)',
+  'access.field.magpieName': 'Name',
+  'access.field.magpieOpenAI': 'Base URL (OpenAI compatible)',
+  'access.field.magpieAnthropic': 'Anthropic compatible',
+  'access.field.magpieGemini': 'Gemini compatible',
+  'access.field.magpieKey': 'API key',
+  'access.field.cherryName': 'Anbietername',
+  'access.field.cherryEndpoint': 'Endpunkteinstellungen',
+  'access.field.cherryEndpointChat': 'OpenAI',
+  'access.field.cherryEndpointResponses': 'OpenAI-Antworten',
+  'access.field.cherryEndpointAnthropic': 'Anthropic Nachrichten',
+  'access.field.cherryEndpointGemini': 'Google Gemini',
   'access.field.cherryKey': 'API-Schlüssel',
   'access.field.cherryHost': 'API-Adresse',
+  'access.field.cherryAnthropicHost': 'Anthropic API-Adresse',
   'access.field.stChat': 'Chat-Abschluss',
   'access.field.stSource': 'Quelle für Chat-Vervollständigung',
+  'access.field.stCustom': 'Custom (OpenAI-compatible)',
+  'access.field.stCustomUrl': 'Benutzerdefinierter Endpunkt (Basis-URL)',
+  'access.field.stCustomKey': 'Benutzerdefinierter API-Schlüssel',
+  'access.field.stCustomModel': 'Enter a Model ID',
   'access.field.stUrl': 'Proxy-Server-URL',
   'access.field.stPassword': 'Proxy-Passwort',
   'access.field.stModel': 'Modell',
-  'access.field.webuiKey': 'Schlüssel',
+  'access.field.webuiKey': 'API-Schlüssel',
+  'access.field.lobeProvider': 'KI-Dienstanbieter',
   'access.field.lobeKey': 'API-Schlüssel',
   'access.field.lobeUrl': 'API-Proxy-URL',
   'access.field.lobeResponses': 'Responses API-Spezifikation verwenden',
@@ -2609,6 +2753,9 @@ export const messages: Record<TranslationKey, string> = {
   'access.cap.imageHelp': 'Mit einem Bildmodell Bilder aus Text erzeugen oder Bilder bearbeiten',
   'access.cap.speech': 'Sprachausgabe',
   'access.cap.speechHelp': 'Text mit einer gewählten Stimme in Sprache umwandeln',
+  'access.cap.voice': 'Eigene Stimmen',
+  'access.cap.voiceHelp':
+    'Eine Stimme aus einer Beschreibung oder einer kurzen Aufnahme erstellen und ihre Stimmen-ID für die Sprachausgabe verwenden',
   'access.cap.transcription': 'Transkription',
   'access.cap.transcriptionHelp': 'Audio in Text umwandeln oder ins Englische übersetzen',
   'access.cap.music': 'Musik',
@@ -2631,6 +2778,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.protocol': 'Protokoll',
   'access.language': 'Sprache',
   'access.noModels': 'Kein Modell im Live-Modellkatalog unterstützt diese Funktion',
+  'access.startForModels': 'Dienst starten, um die Modellliste zu laden',
   'access.copyValue': '{name} kopieren',
   'access.endpoint.health': 'Zustandsprüfung, die {"status":"ok"} zurückgibt; kein Schlüssel nötig',
   'access.endpoint.models': 'Modellliste und einzelne Modelldetails im OpenAI- und Gemini-Format',
@@ -2640,7 +2788,7 @@ export const messages: Record<TranslationKey, string> = {
     'OpenAI Responses, dazu Tokenzählung, Komprimierung sowie Abrufen, Löschen und Abbrechen gespeicherter Antworten',
   'access.endpoint.anthropic': 'Anthropic Messages und Tokenzählung',
   'access.endpoint.gemini':
-    'Gemini-Generierung, Streaming-Generierung, Tokenzählung und Kontext-Caching; Pfade im Gemini-Format außer Decisions funktionieren auch unter /v1',
+    'Gemini-Generierung, Streaming-Generierung, Tokenzählung und Kontext-Caching; Pfade im Gemini-Format außer Decisions und Voices funktionieren auch unter /v1',
   'access.endpoint.interactions':
     'Gemini Interactions: erstellen, abrufen, löschen und abbrechen; dieselben Pfade funktionieren auch unter /v1',
   'access.endpoint.decisions':
@@ -2648,6 +2796,8 @@ export const messages: Record<TranslationKey, string> = {
   'access.endpoint.embeddings': 'Text-Embeddings im OpenAI- und Gemini-Format',
   'access.endpoint.images': 'OpenAI-Bildgenerierung und -bearbeitung sowie Gemini-Imagen-predict',
   'access.endpoint.audio': 'Sprachausgabe, Transkription und Übersetzung',
+  'access.endpoint.voices':
+    'Gemini Voices: eigene Stimmen erstellen, auflisten, abrufen und löschen sowie Stimmbeschreibungen verbessern',
   'access.endpoint.videos': 'Videoaufträge, Status und Downloads im OpenAI- und Gemini-Format',
   'access.endpoint.files':
     'Hochladen, Auflisten, Abrufen und Löschen von Dateien im OpenAI- und Gemini-Format',
@@ -2702,6 +2852,11 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.speech': 'Text in Sprache umwandeln',
   'access.ep.transcription': 'Audio in Text transkribieren',
   'access.ep.translation': 'Audio in englischen Text übersetzen',
+  'access.ep.voiceCreate': 'Stimme aus einer Beschreibung oder Aufnahme erstellen',
+  'access.ep.voiceList': 'Eigene und vordefinierte Stimmen auflisten',
+  'access.ep.voiceGet': 'Stimme mit Hörprobe abrufen',
+  'access.ep.voiceDelete': 'Eigene Stimme löschen',
+  'access.ep.voiceImprove': 'Stimmbeschreibung ausführlicher umformulieren',
   'access.ep.videoCreate': 'Videoerzeugung starten',
   'access.ep.videoList': 'Videoaufträge auflisten',
   'access.ep.videoGet': 'Status eines Videoauftrags abrufen',
@@ -2716,5 +2871,7 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.fileDelete': 'Datei löschen',
   'access.ep.media': 'In einer Antwort erzeugtes Bild oder Audio abrufen',
   'access.ep.live': 'Live-WebSocket-Sitzung öffnen',
+  'access.ep.liveStandard':
+    'Standard-Live-WebSocket der Gemini API für die offiziellen SDKs öffnen',
   'access.ep.robotics': 'Gemini-Robotics-WebSocket-Stream öffnen',
 }

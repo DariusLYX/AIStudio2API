@@ -9,6 +9,7 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
+import { copyText as writeClipboard } from '@/clipboard'
 import { useI18n } from '@/i18n'
 import UiIcon from './UiIcon.vue'
 
@@ -22,7 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const copied = ref(false)
-// opener 是对话框打开时持有焦点的元素，关闭后焦点回到它
+// opener 在打开瞬间同步捕获原焦点元素，关闭后归还焦点
 let opener: Element | null = null
 watch(
   () => props.open,
@@ -31,14 +32,13 @@ watch(
   },
   { flush: 'sync' },
 )
-// clipboardAvailable 表示页面处于可使用剪贴板 API 的安全上下文
-const clipboardAvailable = window.isSecureContext
+let copyTimer: number | undefined
 
-// copy 复制完整正文并短暂显示已复制
 async function copy(text: string): Promise<void> {
-  await navigator.clipboard.writeText(text)
+  if (!(await writeClipboard(text))) return
   copied.value = true
-  window.setTimeout(() => (copied.value = false), 1200)
+  window.clearTimeout(copyTimer)
+  copyTimer = window.setTimeout(() => (copied.value = false), 1200)
 }
 </script>
 
@@ -64,13 +64,23 @@ async function copy(text: string): Promise<void> {
             </DialogDescription>
           </div>
           <button
-            v-if="copyText && clipboardAvailable"
+            v-if="copyText"
             type="button"
             class="flex shrink-0 items-center gap-1 rounded px-2 py-1 text-xs text-gray-400 hover:bg-raised hover:text-white"
             @click="copy(copyText)"
           >
             <UiIcon :name="copied ? 'check' : 'copy'" :size="12" />
-            {{ copied ? t('common.copied') : t('common.copy') }}
+            <span class="grid text-left whitespace-nowrap">
+              <span class="[grid-area:1/1]" :class="{ invisible: copied }" :aria-hidden="copied">{{
+                t('common.copy')
+              }}</span>
+              <span
+                class="[grid-area:1/1]"
+                :class="{ invisible: !copied }"
+                :aria-hidden="!copied"
+                >{{ t('common.copied') }}</span
+              >
+            </span>
           </button>
           <DialogClose
             v-tooltip="t('common.close')"

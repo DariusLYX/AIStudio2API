@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from 'reka-ui'
 import { api } from '@/api'
+import { copyText } from '@/clipboard'
 import { useI18n } from '@/i18n'
 import { byteLength, prettyBody } from '@/logs'
 import type { RequestBody, UsageRecord } from '@/types'
@@ -26,8 +27,6 @@ const body = ref<RequestBody | null>(null)
 const bodyState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const bodyError = ref('')
 const copied = ref('')
-// clipboardAvailable 表示页面处于可使用剪贴板 API 的安全上下文
-const clipboardAvailable = window.isSecureContext
 
 watch(
   () => props.record,
@@ -84,11 +83,13 @@ const summary = computed(() => {
   ]
 })
 
-// copy 复制文本并短暂显示已复制
+let copyTimer: number | undefined
+
 async function copy(kind: string, text: string): Promise<void> {
-  await navigator.clipboard.writeText(text)
+  if (!(await copyText(text))) return
   copied.value = kind
-  window.setTimeout(() => {
+  window.clearTimeout(copyTimer)
+  copyTimer = window.setTimeout(() => {
     if (copied.value === kind) copied.value = ''
   }, 1200)
 }
@@ -110,13 +111,25 @@ async function copy(kind: string, text: string): Promise<void> {
             <DialogDescription class="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-400">
               <code class="font-mono text-gray-300">{{ record.id }}</code>
               <button
-                v-if="clipboardAvailable"
                 type="button"
                 class="flex items-center gap-1 rounded px-1.5 py-0.5 text-gray-500 hover:bg-raised hover:text-white"
                 @click="copy('id', record.id)"
               >
                 <UiIcon :name="copied === 'id' ? 'check' : 'copy'" :size="12" />
-                {{ copied === 'id' ? t('common.copied') : t('common.copy') }}
+                <span class="grid text-left whitespace-nowrap">
+                  <span
+                    class="[grid-area:1/1]"
+                    :class="{ invisible: copied === 'id' }"
+                    :aria-hidden="copied === 'id'"
+                    >{{ t('common.copy') }}</span
+                  >
+                  <span
+                    class="[grid-area:1/1]"
+                    :class="{ invisible: copied !== 'id' }"
+                    :aria-hidden="copied !== 'id'"
+                    >{{ t('common.copied') }}</span
+                  >
+                </span>
               </button>
               <span class="tabular-nums">{{ dateTime(record.time, true) }}</span>
             </DialogDescription>
@@ -141,7 +154,9 @@ async function copy(kind: string, text: string): Promise<void> {
                     ? 'bg-red-500/15 text-red-300'
                     : record.state === 'cancelled'
                       ? 'bg-gray-500/15 text-gray-300'
-                      : 'bg-green-500/15 text-green-300'
+                      : record.state === 'completed' || record.state === 'tool_calls'
+                        ? 'bg-green-500/15 text-green-300'
+                        : 'bg-yellow-500/15 text-yellow-300'
                 "
                 >{{ dimensionLabel('state', record.state) }}</span
               >
@@ -243,13 +258,25 @@ async function copy(kind: string, text: string): Promise<void> {
                       .replace('{size}', formatBytes(part.size))
                   }}</span>
                   <button
-                    v-if="clipboardAvailable"
                     type="button"
                     class="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 text-gray-500 hover:bg-raised hover:text-white"
                     @click="copy(part.kind, part.text)"
                   >
                     <UiIcon :name="copied === part.kind ? 'check' : 'copy'" :size="12" />
-                    {{ copied === part.kind ? t('common.copied') : t('common.copy') }}
+                    <span class="grid text-left whitespace-nowrap">
+                      <span
+                        class="[grid-area:1/1]"
+                        :class="{ invisible: copied === part.kind }"
+                        :aria-hidden="copied === part.kind"
+                        >{{ t('common.copy') }}</span
+                      >
+                      <span
+                        class="[grid-area:1/1]"
+                        :class="{ invisible: copied !== part.kind }"
+                        :aria-hidden="copied !== part.kind"
+                        >{{ t('common.copied') }}</span
+                      >
+                    </span>
                   </button>
                 </div>
                 <pre

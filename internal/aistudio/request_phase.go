@@ -2,7 +2,8 @@ package aistudio
 
 import "context"
 
-// RequestPhase 表示受保护请求的当前准备阶段，Camoufox 界面运行在页面发出 GenerateContent 之前以 camoufoxnative.GenerateStep 的步骤说明为阶段
+// RequestPhase 表示受保护请求的当前准备阶段
+// Camoufox 界面运行在页面发出 GenerateContent 前以 camoufoxnative.GenerateStep 的步骤说明为阶段
 type RequestPhase string
 
 const (
@@ -21,6 +22,20 @@ type upstreamModeContextKey struct{}
 type serviceRunContextKey struct{}
 
 type regenerationContextKey struct{}
+
+type upstreamCallContextKey struct{}
+
+// ContextWithUpstreamCallObserver 记录每次实际发往上游的生成调用，返回在调用结束时写入终态与是否 429 的结算函数
+func ContextWithUpstreamCallObserver(ctx context.Context, observer func(accountLabel, channel string) func(state string, rateLimited bool)) context.Context {
+	return context.WithValue(ctx, upstreamCallContextKey{}, observer)
+}
+
+func beginUpstreamCall(ctx context.Context, accountLabel, channel string) func(state string, rateLimited bool) {
+	if observer, ok := ctx.Value(upstreamCallContextKey{}).(func(string, string) func(string, bool)); ok && observer != nil {
+		return observer(accountLabel, channel)
+	}
+	return nil
+}
 
 // ContextWithServiceRun 记下生成服务本次运行的上下文，服务停止时它被取消
 func ContextWithServiceRun(ctx context.Context, run context.Context) context.Context {
@@ -45,7 +60,8 @@ func afterServiceStop(ctx context.Context, stop func()) func() bool {
 	return context.AfterFunc(run, stop)
 }
 
-// ContextWithRegenerationObserver 在流在完成前中断、流尾为 5xx 或上游异常结束而重新生成之前调用 observer，attempt 从 1 起，reason 为中断错误或结束原因
+// ContextWithRegenerationObserver 注册重新生成前回调（流提前中断、流尾 5xx 或上游异常结束时触发）
+// attempt 从 1 起，reason 为中断错误或结束原因
 func ContextWithRegenerationObserver(ctx context.Context, observer func(attempt int, reason string)) context.Context {
 	return context.WithValue(ctx, regenerationContextKey{}, observer)
 }

@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -82,11 +83,12 @@ func TestUploadInlineMediaPersistsCompletedFileOnCancel(t *testing.T) {
 	client := NewClient(ClientOptions{Transport: fake})
 	service := &PooledService{client: client, pool: pool}
 
+	// 使用超过首轮异步内联阈值（6 MiB）的两张大附件以走同步并发 Drive 上传路径
 	contents := []Content{{
 		Role: RoleUser,
 		Parts: []Part{
-			{DisplayName: "first.jpg", InlineData: &Blob{MIME: "image/jpeg", Data: []byte("first-image-bytes")}},
-			{DisplayName: "second.jpg", InlineData: &Blob{MIME: "image/jpeg", Data: []byte("second-image-bytes")}},
+			{DisplayName: "first.jpg", InlineData: NewBlob("image/jpeg", bytes.Repeat([]byte("A"), 4<<20))},
+			{DisplayName: "second.jpg", InlineData: NewBlob("image/jpeg", bytes.Repeat([]byte("B"), 4<<20))},
 		},
 	}}
 

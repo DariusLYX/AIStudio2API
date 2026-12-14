@@ -36,7 +36,8 @@ import {
 
 const props = defineProps<{ models: Model[]; accounts: Account[]; cooldowns: Cooldown[] }>()
 const { t, errorText } = useI18n()
-const { compact, integer, usd, percent, duration, dateTime, dimensionLabel } = useUsageFormat()
+const { compact, integer, usd, decimal, percent, duration, dateTime, dimensionLabel } =
+  useUsageFormat()
 const state = useUsageState()
 
 // filterOptions 返回筛选候选，模型按模型目录顺序排列，目录外的取值排在最后
@@ -75,7 +76,6 @@ const hasFilters = computed(() => dimensions.some((item) => (state.filters[item]
 const apiKeys = computed(
   () => (report.value?.options.api_key ?? []).filter((value) => value !== '').length >= 2,
 )
-// shownDimensions 是筛选栏与堆叠方式列出的维度
 const shownDimensions = computed(() =>
   dimensions.filter((item) => item !== 'api_key' || apiKeys.value),
 )
@@ -93,7 +93,6 @@ function baseQuery(): URLSearchParams | null {
   return query
 }
 
-// load 读取用量报告，新的请求会取消尚未完成的旧请求
 async function load(): Promise<void> {
   const query = baseQuery()
   if (query === null) {
@@ -122,7 +121,6 @@ async function load(): Promise<void> {
   }
 }
 
-// loadPairs 读取当前范围与筛选下一个账户或模型的组合明细
 async function loadPairs(dimension: 'account' | 'model', key: string): Promise<UsagePair[]> {
   const query = baseQuery()
   if (query === null) throw new Error(t('usage.rangeInvalid'))
@@ -130,7 +128,6 @@ async function loadPairs(dimension: 'account' | 'model', key: string): Promise<U
   return api.usagePairs(query)
 }
 
-// refresh 立即刷新报告与请求记录
 function refresh(): void {
   void load()
   recordsRefresh.value++
@@ -146,7 +143,6 @@ watch(apiKeys, (value) => {
   if (!value && state.stack === 'api_key') state.stack = 'model'
 })
 
-// tick 每秒更新时钟，到期且页面可见时自动刷新
 function tick(): void {
   now.value = Date.now()
   if (
@@ -177,12 +173,10 @@ onDeactivated(() => {
   document.removeEventListener('visibilitychange', resume)
 })
 
-// applyRange 应用时间范围选择
 function applyRange(range: RangePreset, from: string, to: string): void {
   Object.assign(state, { range, from, to })
 }
 
-// setFilter 替换一个维度的筛选值
 function setFilter(dimension: UsageDimension, values: string[]): void {
   const filters = { ...state.filters }
   if (values.length === 0) delete filters[dimension]
@@ -190,13 +184,11 @@ function setFilter(dimension: UsageDimension, values: string[]): void {
   state.filters = filters
 }
 
-// addFilter 把取值加入维度筛选
 function addFilter(dimension: UsageDimension, value: string): void {
   const values = state.filters[dimension] ?? []
   if (!values.includes(value)) setFilter(dimension, [...values, value])
 }
 
-// clearFilters 清除全部维度筛选
 function clearFilters(): void {
   state.filters = {}
 }
@@ -207,12 +199,11 @@ const activeChips = computed(() =>
   ),
 )
 
-// relative 返回相对变化比例，上一周期为 0 时返回 null
 function relative(current: number, previous: number): number | null {
   return previous > 0 ? (current - previous) / previous : null
 }
 
-// delta 生成相对上一周期的变化标注
+// delta 生成相对上一周期的变化标注，持平时不带方向箭头与加号
 function delta(
   change: number | null,
   text: (value: number) => string,
@@ -221,7 +212,7 @@ function delta(
   | {
       text: string
       tone: 'good' | 'bad' | 'neutral'
-      direction: 'up' | 'down'
+      direction: 'up' | 'down' | null
       help: string
     }
   | undefined {
@@ -231,9 +222,9 @@ function delta(
   const range = `${dateTime(new Date(new Date(value.from).getTime() - span))} – ${dateTime(value.from)}`
   const flat = Math.abs(change) < 0.0005
   return {
-    text: `${change >= 0 ? '+' : '−'}${text(Math.abs(change))}`,
+    text: flat ? text(0) : `${change > 0 ? '+' : '−'}${text(Math.abs(change))}`,
     tone: flat || better === 'none' ? 'neutral' : change > 0 === (better === 'up') ? 'good' : 'bad',
-    direction: change >= 0 ? 'up' : 'down',
+    direction: flat ? null : change > 0 ? 'up' : 'down',
     help: t('usage.vsPrevious').replace('{range}', range),
   }
 }
@@ -287,7 +278,7 @@ const kpis = computed(() => {
       ],
       delta: delta(
         rate === null || previousRate === null ? null : rate - previousRate,
-        (item) => t('usage.points').replace('{value}', (item * 100).toFixed(1)),
+        (item) => t('usage.points').replace('{value}', decimal(item * 100)),
         'up',
       ),
       spark: series((bucket) => {
@@ -442,7 +433,10 @@ const statusOptions = computed(() =>
         {{ t('usage.filtersClear') }}
       </button>
     </div>
-    <div v-if="activeChips.length > 0" class="page-x flex flex-wrap gap-1.5 pt-3">
+    <div
+      v-if="activeChips.length > 0"
+      class="page-x flex max-h-24 shrink-0 flex-wrap gap-1.5 overflow-y-auto pt-3 [scrollbar-width:thin]"
+    >
       <span
         v-for="chip in activeChips"
         :key="`${chip.dimension}:${chip.value}`"
@@ -515,7 +509,11 @@ const statusOptions = computed(() =>
       </div>
 
       <template v-else-if="report !== null">
-        <div class="space-y-4" :aria-busy="loading">
+        <div
+          class="space-y-4 transition-opacity duration-150"
+          :class="{ 'opacity-50': loading }"
+          :aria-busy="loading"
+        >
           <div
             v-if="report.totals.requests === 0"
             class="flex flex-col items-center justify-center rounded-lg border border-dashed border-line px-6 py-20 text-center"

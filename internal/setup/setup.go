@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
@@ -63,12 +64,12 @@ type setupOptions struct {
 	renew        bool
 }
 
-// accountTarget 保存 setup 得到的账户并返回账户名称
 type accountTarget interface {
 	Save(ctx context.Context, accountConfig aistudio.AccountConfig, state aistudio.StorageState, fingerprintDirectory string) (string, error)
 }
 
-// Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例；上传到远程实例的账户带 Chrome OAuth 材料时留在前台为它们续签
+// Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例
+// 上传到远程实例的账户若含 Chrome OAuth 材料，则留在前台持续续签
 func Run(ctx context.Context, cfg config.Config, args []string) error {
 	options, err := parseSetupFlags(args, cfg)
 	if err != nil {
@@ -113,7 +114,6 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 	return renewRemote(ctx, remote.renewals, i18n.Stdout, pushTo(client))
 }
 
-// importAccounts 按参数从 storage state 文件、Cookie、隔离登录或本机 Chrome 导入账户
 func importAccounts(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, input io.Reader) error {
 	if options.storageState != "" {
 		return importStorageState(ctx, target, options)
@@ -134,12 +134,10 @@ func importAccounts(ctx context.Context, cfg config.Config, target accountTarget
 	return importChromeAccounts(ctx, cfg, target, options, input, i18n.Stdout)
 }
 
-// localTarget 将账户写入本机账户目录
 type localTarget struct {
 	store *aistudio.AccountStore
 }
 
-// Save 创建本机账户目录并保存隔离登录指纹
 func (target localTarget) Save(
 	_ context.Context,
 	accountConfig aistudio.AccountConfig,
@@ -258,7 +256,6 @@ func remoteOrigin(raw string) (string, error) {
 	return parsed.Scheme + "://" + parsed.Host, nil
 }
 
-// verifyAuthUser 识别 Cookie 登录 AI Studio 的账户
 var verifyAuthUser = chromeauth.VerifyAuthUser
 
 func importStorageState(ctx context.Context, target accountTarget, options setupOptions) error {
@@ -268,6 +265,9 @@ func importStorageState(ctx context.Context, target accountTarget, options setup
 	}
 	if _, err := aistudio.NewSigner().Authorization(state); err != nil {
 		return fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
+	}
+	if state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
 	}
 	label := ""
 	if extension, exists, err := state.AuthExtension(); err != nil {
@@ -305,6 +305,9 @@ func importCookies(ctx context.Context, target accountTarget, options setupOptio
 	}
 	if _, err := aistudio.NewSigner().Authorization(state); err != nil {
 		return fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
+	}
+	if state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
 	}
 	email := ""
 	if len(options.emails) == 1 {
@@ -515,10 +518,18 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 		storageState: strings.TrimSpace(*storageState), login: *login,
 		chromeRoot: strings.TrimSpace(*chromeRoot), profiles: profiles, emails: emails,
 		proxy:  strings.TrimSpace(*proxy),
-		locale: strings.TrimSpace(*locale), timezone: strings.TrimSpace(*timezone),
+		locale: strings.TrimSpace(*locale), timezone: aistudio.NormalizeTimezone(*timezone),
 		authUser: *authUser,
 		token:    strings.TrimSpace(*token),
 		renew:    *renew,
+	}
+	if strings.TrimSpace(*timezone) != "" {
+		if options.timezone == "" || strings.EqualFold(options.timezone, "local") {
+			return setupOptions{}, fmt.Errorf("账户 timezone 无效: %q", *timezone)
+		}
+		if _, err := time.LoadLocation(options.timezone); err != nil {
+			return setupOptions{}, fmt.Errorf("账户 timezone 无效: %q", *timezone)
+		}
 	}
 	options.egress = options.proxy
 	if proxies := config.ProxyList(cfg.Proxy); options.egress == "" && len(proxies) > 0 {
@@ -627,7 +638,6 @@ func validateSetupRoot(root string) error {
 	return nil
 }
 
-// checkAccess 在保存前确认 Google 没有拒绝该账户使用 AI Studio
 func checkAccess(ctx context.Context, email string, state *aistudio.StorageState, egress string, authUser int) error {
 	_, err := chromeauth.CheckAccess(ctx, state, egress, authUser)
 	if denial := aistudio.RestrictionDenial(err); denial != nil {

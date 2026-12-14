@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import App from './App.vue'
 import { afterTask } from './lazy'
+import { libraryPageLoader, playgroundPageLoader } from './playground/preload'
 
 declare module 'vue-router' {
   // RouteMeta 中 studio 表示 API 试用页，其余路由为管理端主页面
@@ -12,14 +13,13 @@ declare module 'vue-router' {
 // studio 为 API 试用页的路由信息，路径与官网 Playground 相同
 const studio = { studio: true }
 
-// routes 为管理端主页面与 API 试用页
 const routes: RouteRecordRaw[] = [
   { path: '/', name: 'console', component: App },
   { path: '/login', name: 'login', component: App },
   {
     path: '/prompts/new_chat',
     name: 'prompt',
-    component: () => import('@/playground/PlaygroundPage.vue').then(afterTask),
+    component: playgroundPageLoader.load,
     meta: studio,
   },
   {
@@ -57,7 +57,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/library',
     name: 'library',
-    component: () => import('@/playground/LibraryPage.vue').then(afterTask),
+    component: libraryPageLoader.load,
     meta: studio,
   },
   {

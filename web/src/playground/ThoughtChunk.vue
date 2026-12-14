@@ -1,3 +1,16 @@
+<script lang="ts">
+// tokenFormats 按语言缓存数字格式化器，避免流式思考期间重复构造
+const tokenFormats = new Map<string, Intl.NumberFormat>()
+function tokenFormat(lang: string): Intl.NumberFormat {
+  let formatter = tokenFormats.get(lang)
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(lang)
+    tokenFormats.set(lang, formatter)
+  }
+  return formatter
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import DisclosureChevron from '@/components/DisclosureChevron.vue'
@@ -19,40 +32,37 @@ const props = defineProps<{
 const { t, locale } = useI18n()
 const expanded = ref(false)
 
-// heading 按官网取小标题的规则取思考中最后一个含粗体的行的粗体文字
-const heading = computed(
-  () =>
-    props.text
-      .split('\n')
-      .map(
-        (line) =>
-          line
-            .trim()
-            .match(/\*\*(.*)\*\*/)?.[1]
-            ?.trim() ?? '',
-      )
-      .filter(Boolean)
-      .at(-1) ?? '',
-)
-// toggleText 是底栏的展开或折叠提示
+// heading 从末尾反向取思考中最后一个含粗体的行的粗体文字，避免流式阶段对全文拆行匹配
+const heading = computed(() => {
+  const source = props.text
+  let end = source.length
+  while (end > 0) {
+    const start = source.lastIndexOf('\n', end - 1)
+    const line = source.slice(start + 1, end).trim()
+    if (line.includes('**')) {
+      const matched = line.match(/\*\*(.*)\*\*/)?.[1]?.trim()
+      if (matched) return matched
+    }
+    if (start < 0) break
+    end = start
+  }
+  return ''
+})
 const toggleText = computed(() =>
   expanded.value ? t('pg.collapseThoughts') : t('pg.expandThoughts'),
 )
-// showHeading 表示折叠的底栏显示最新的思考小标题，没有小标题时提示展开
 const showHeading = computed(() => !expanded.value && heading.value !== '')
-// meta 是思考结束后标题行右侧的思考耗时与思考 token 数
 const meta = computed(() =>
   [
     props.duration === undefined ? '' : formatDuration(props.duration / 1000),
     props.tokens === undefined
       ? ''
-      : t('pg.tokens').replace('{count}', new Intl.NumberFormat(locale.value).format(props.tokens)),
+      : t('pg.tokens').replace('{count}', tokenFormat(locale.value).format(props.tokens)),
   ]
     .filter(Boolean)
     .join(' · '),
 )
 
-// onKey 以回车或空格切换展开
 function onKey(event: KeyboardEvent): void {
   if (event.key !== 'Enter' && event.key !== ' ') return
   event.preventDefault()

@@ -2,22 +2,18 @@ package api
 
 import (
 	"bytes"
-	"crypto/md5"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"mime"
 	"strconv"
 
-	mp3 "github.com/Mag1cFall/go-mp3"
-	mp3pcm "github.com/Mag1cFall/go-mp3/pcm"
-	"github.com/mewkiz/flac"
-	"github.com/mewkiz/flac/frame"
-	"github.com/mewkiz/flac/meta"
 	"github.com/thesyncim/gopus"
 	"github.com/thesyncim/gopus/container/ogg"
 	aacpcm "github.com/tphakala/go-aac/pcm"
-	"github.com/zaf/g711"
+	mp3 "github.com/tphakala/go-mp3"
+	mp3pcm "github.com/tphakala/go-mp3/pcm"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/resample"
@@ -37,10 +33,26 @@ type audioOutput struct {
 	BitRate    int
 }
 
+// 音频输出采样率范围（Hz），0 表示沿用源音频采样率
+const (
+	minAudioSampleRate = 8000
+	maxAudioSampleRate = 192000
+)
+
+func validateAudioFormat(sampleRate, bitRate int) error {
+	if sampleRate < 0 || sampleRate > 0 && (sampleRate < minAudioSampleRate || sampleRate > maxAudioSampleRate) {
+		return fmt.Errorf("sample_rate must be 0 or between %d and %d", minAudioSampleRate, maxAudioSampleRate)
+	}
+	if bitRate < 0 {
+		return fmt.Errorf("bit_rate must not be negative")
+	}
+	return nil
+}
+
 // mp3SampleRates 为 MPEG-1 Layer III 编码器接受的输入采样率
 var mp3SampleRates = []int{32000, 44100, 48000}
 
-// mp3BitRates 为 MPEG-1 Layer III 的 CBR 码率
+// mp3BitRates 为 MPEG-1 Layer III 支持的 CBR 码率（bps）
 var mp3BitRates = []int{32000, 40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 160000, 192000, 224000, 256000, 320000}
 
 // aacSampleRates 为 AAC-LC 编码器接受的输入采样率
@@ -86,6 +98,15 @@ func mediaPCM(media aistudio.Blob) (audioPCM, error) {
 
 // encodeAudio 把 PCM 重采样到目标或编码器支持的采样率后编码，返回编码数据与编码时的 PCM 参数
 func encodeAudio(audio audioPCM, output audioOutput) ([]byte, audioPCM, error) {
+	if err := validateAudioFormat(output.SampleRate, output.BitRate); err != nil {
+		return nil, audioPCM{}, err
+	}
+	if audio.Channels <= 0 {
+		return nil, audioPCM{}, fmt.Errorf("audio channels %d must be positive", audio.Channels)
+	}
+	if audio.SampleRate <= 0 {
+		return nil, audioPCM{}, fmt.Errorf("source audio sample_rate %d must be positive", audio.SampleRate)
+	}
 	rate := output.SampleRate
 	if rate == 0 {
 		rate = audio.SampleRate
@@ -97,6 +118,9 @@ func encodeAudio(audio audioPCM, output audioOutput) ([]byte, audioPCM, error) {
 		rate = supportedSampleRate(rate, aacSampleRates)
 	case "opus":
 		rate = supportedSampleRate(rate, opusSampleRates)
+	}
+	if rate != audio.SampleRate && (audio.SampleRate < minAudioSampleRate || audio.SampleRate > maxAudioSampleRate) {
+		return nil, audioPCM{}, fmt.Errorf("source audio sample_rate %d must be between %d and %d", audio.SampleRate, minAudioSampleRate, maxAudioSampleRate)
 	}
 	audio = resamplePCM(audio, rate)
 	var data []byte
@@ -113,14 +137,14 @@ func encodeAudio(audio audioPCM, output audioOutput) ([]byte, audioPCM, error) {
 	case "flac":
 		data, err = encodeFLAC(audio)
 	case "alaw":
-		data = g711.EncodeAlaw(audio.Data)
+		data = encodeAlaw(audio.Data)
 	case "mulaw":
-		data = g711.EncodeUlaw(audio.Data)
+		data = encodeUlaw(audio.Data)
 	}
 	return data, audio, err
 }
 
-// supportedSampleRate 返回不低于目标的最小支持采样率，目标高于全部取值时返回最高采样率
+// supportedSampleRate 返回升序 rates 中不低于目标的最小采样率，超出上限时返回最高采样率
 func supportedSampleRate(rate int, rates []int) int {
 	for _, value := range rates {
 		if value >= rate {
@@ -130,7 +154,6 @@ func supportedSampleRate(rate int, rates []int) int {
 	return rates[len(rates)-1]
 }
 
-// resamplePCM 把 PCM 转换为 rate 采样率
 func resamplePCM(audio audioPCM, rate int) audioPCM {
 	if rate == audio.SampleRate {
 		return audio
@@ -138,10 +161,9 @@ func resamplePCM(audio audioPCM, rate int) audioPCM {
 	return audioPCM{Data: resample.PCM(audio.Data, audio.Channels, audio.SampleRate, rate), SampleRate: rate, Channels: audio.Channels}
 }
 
-// mp3DefaultBitRate 为未指定码率时的 MP3 码率
 const mp3DefaultBitRate = 192000
 
-// encodeMP3 以最接近目标码率的 CBR 码率编码 MPEG-1 Layer III，码率为零时使用 mp3DefaultBitRate，码率搜索使用快速模式
+// encodeMP3 以最接近目标码率的 CBR 码率编码 MPEG-1 Layer III，码率为零时使用 mp3DefaultBitRate
 func encodeMP3(audio audioPCM, bitRate int) ([]byte, error) {
 	if bitRate == 0 {
 		bitRate = mp3DefaultBitRate
@@ -153,7 +175,7 @@ func encodeMP3(audio audioPCM, bitRate int) ([]byte, error) {
 		}
 	}
 	bitRate = nearest
-	encoder, err := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: audio.SampleRate, Channels: audio.Channels, Bitrate: bitRate, RateControl: mp3.RateControlFast})
+	encoder, err := mp3.NewEncoder(mp3.EncoderConfig{SampleRate: audio.SampleRate, Channels: audio.Channels, Bitrate: bitRate})
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +208,8 @@ func encodeAAC(audio audioPCM, bitRate int) ([]byte, error) {
 	return output.Bytes(), err
 }
 
-// encodeOggOpus 以 20 ms 帧编码 Ogg Opus，pre-skip 为编码器前瞻，末页 granule 截去补齐的静音
+// encodeOggOpus 以 20 ms 帧编码 Ogg Opus
+// granule 按 RFC 7845 折算为 48 kHz 采样数，pre-skip 取编码器前瞻，末页 granule 截去末尾补零静音
 func encodeOggOpus(audio audioPCM, bitRate int) ([]byte, error) {
 	encoder, err := gopus.NewEncoder(gopus.EncoderConfig{SampleRate: audio.SampleRate, Channels: audio.Channels, Application: gopus.ApplicationAudio})
 	if err != nil {
@@ -233,40 +256,54 @@ func encodeOggOpus(audio audioPCM, bitRate int) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
-// encodeFLAC 以 4096 样本定长块编码 16-bit FLAC，STREAMINFO 写入总样本数与 PCM 的 MD5
 func encodeFLAC(audio audioPCM) ([]byte, error) {
-	const blockSize = 4096
-	frames := len(audio.Data) / 2 / audio.Channels
-	var output bytes.Buffer
-	encoder, err := flac.NewEncoder(&output, &meta.StreamInfo{
-		BlockSizeMin: blockSize, BlockSizeMax: blockSize, SampleRate: uint32(audio.SampleRate),
-		NChannels: uint8(audio.Channels), BitsPerSample: 16, NSamples: uint64(frames), MD5sum: md5.Sum(audio.Data),
-	})
-	if err != nil {
-		return nil, err
-	}
-	for start := 0; start < frames; start += blockSize {
-		count := min(blockSize, frames-start)
-		subframes := make([]*frame.Subframe, audio.Channels)
-		for channel := range subframes {
-			samples := make([]int32, count)
-			for index := range samples {
-				samples[index] = int32(int16(binary.LittleEndian.Uint16(audio.Data[((start+index)*audio.Channels+channel)*2:])))
-			}
-			subframes[channel] = &frame.Subframe{SubHeader: frame.SubHeader{Pred: frame.PredVerbatim}, NSamples: count, Samples: samples}
-		}
-		if err := encoder.WriteFrame(&frame.Frame{Header: frame.Header{
-			HasFixedBlockSize: true, BlockSize: uint16(count), SampleRate: uint32(audio.SampleRate),
-			Channels: frame.Channels(audio.Channels - 1), BitsPerSample: 16,
-		}, Subframes: subframes}); err != nil {
-			return nil, err
-		}
-	}
-	if err := encoder.Close(); err != nil {
-		return nil, err
-	}
-	return output.Bytes(), nil
+	return encodeFLACVerbatim(audio)
 }
 
 // audioContentTypes 为 OpenAI Speech 中需要转码的 response_format 对应的 Content-Type
 var audioContentTypes = map[string]string{"mp3": "audio/mpeg", "opus": "audio/opus", "aac": "audio/aac", "flac": "audio/flac"}
+
+// encodeAlaw 按 ITU-T G.711 A-law 把 16-bit 小端 PCM 编码为每样本 1 字节
+func encodeAlaw(pcm []byte) []byte {
+	out := make([]byte, len(pcm)>>1)
+	for i := 0; i+1 < len(pcm); i += 2 {
+		frame := int16(binary.LittleEndian.Uint16(pcm[i:]))
+		sign := ((^frame) >> 8) & 0x80
+		if sign == 0 {
+			frame = ^frame
+		}
+		compressed := frame >> 4
+		if compressed > 15 {
+			seg := int16(12 - bits.LeadingZeros16(uint16(compressed)))
+			compressed >>= seg - 1
+			compressed -= 16
+			compressed += seg << 4
+		}
+		out[i>>1] = uint8((sign | compressed) ^ 0x0055)
+	}
+	return out
+}
+
+// encodeUlaw 按 ITU-T G.711 μ-law 把 16-bit 小端 PCM 编码为每样本 1 字节
+func encodeUlaw(pcm []byte) []byte {
+	const (
+		ulawBias = 33
+		ulawClip = 0x1FFF
+	)
+	out := make([]byte, len(pcm)>>1)
+	for i := 0; i+1 < len(pcm); i += 2 {
+		frame := int16(binary.LittleEndian.Uint16(pcm[i:]))
+		sign := ((^frame) >> 8) & 0x80
+		if sign == 0 {
+			frame = ^frame
+		}
+		frame = (frame >> 2) + ulawBias
+		if frame > ulawClip {
+			frame = ulawClip
+		}
+		seg := int16(16 - bits.LeadingZeros16(uint16(frame>>5)))
+		lowNibble := 0x000F - ((frame >> seg) & 0x000F)
+		out[i>>1] = uint8(sign | ((8 - seg) << 4) | lowNibble)
+	}
+	return out
+}

@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { api } from '@/api'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
+import { clearSearchOnEscape } from '@/keyboard'
 import { splitReason } from '@/cooldowns'
 import { formatLogNumber } from '@/logs'
 import { usePaged } from '@/paging'
@@ -16,6 +17,7 @@ const props = defineProps<{
   cooldowns: Cooldown[]
   requests: RequestSummary[]
   loading: boolean
+  refreshing: boolean
   cooldownError: string
   requestError: string
 }>()
@@ -27,7 +29,13 @@ const emit = defineEmits<{
 
 const { locale, t, errorText, logText } = useI18n()
 const cancelling = ref('')
-const refreshing = ref(false)
+let refreshLocked = false
+watch(
+  () => props.refreshing,
+  (busy) => {
+    if (!busy) refreshLocked = false
+  },
+)
 const search = ref('')
 const selectedCategory = ref('')
 const cooldownModel = ref('')
@@ -37,12 +45,10 @@ const accountLabels = computed(
   () => new Map(props.accounts.map((account) => [account.id, account.label])),
 )
 
-// accountLabel 将稳定账户 ID 映射为用户显示名称
 function accountLabel(id: string, label: string): string {
   return label || accountLabels.value.get(id) || '—'
 }
 
-// matchesAccount 按邮箱或账户 ID 子串匹配（不区分大小写）
 function matchesAccount(accountID: string, label: string): boolean {
   const needle = search.value.trim().toLowerCase()
   if (needle === '') return true
@@ -77,7 +83,6 @@ const modelCooldowns = computed(() =>
     (item) => cooldownModel.value === '' || item.model_id === cooldownModel.value,
   ),
 )
-// visibleRequests 是搜索与所选模型的请求，最近开始的在前
 const visibleRequests = computed(() =>
   searchedRequests.value
     .filter((item) => requestModel.value === '' || item.model === requestModel.value)
@@ -95,12 +100,10 @@ interface BulkClearSnapshot {
 const bulkConfirm = ref<BulkClearSnapshot | null>(null)
 const bulkClearing = ref(false)
 
-// categoryLabel 返回冷却类型的当前语言名称，没有类型时为其他
 function categoryLabel(category: string): string {
   return category ? logText(category) : t('cooldowns.other')
 }
 
-// categories 是全部与各冷却类型的数量，类型按数量从多到少排列
 const categories = computed(() => {
   const counts = new Map<string, number>()
   for (const cooldown of modelCooldowns.value) {
@@ -110,7 +113,6 @@ const categories = computed(() => {
   return [...counts.entries()].sort((left, right) => right[1] - left[1])
 })
 
-// activeCategory 是当前生效的冷却类型，所选类型已无冷却时为全部
 const activeCategory = computed(() =>
   categories.value.length > 1 &&
   categories.value.some(([category]) => category === selectedCategory.value)
@@ -118,7 +120,6 @@ const activeCategory = computed(() =>
     : '',
 )
 
-// visibleCooldowns 是所选类型的冷却，按恢复时间先后排列
 const visibleCooldowns = computed(() =>
   modelCooldowns.value
     .filter(
@@ -129,7 +130,6 @@ const visibleCooldowns = computed(() =>
     .sort((left, right) => Date.parse(left.until) - Date.parse(right.until)),
 )
 
-// 冷却与请求列表每页 50 条，筛选变化时回到第一页
 const pageSize = 50
 const {
   page: cooldownPage,
@@ -145,7 +145,6 @@ watch([search, cooldownModel, activeCategory], () => (cooldownPage.value = 1))
 watch([search, requestModel], () => (requestPage.value = 1))
 const cooldownList = ref<HTMLElement>()
 const requestList = ref<HTMLElement>()
-// 翻页后列表回到顶部
 watch(cooldownPage, () => cooldownList.value?.scrollTo({ top: 0 }))
 watch(requestPage, () => requestList.value?.scrollTo({ top: 0 }))
 
@@ -157,14 +156,12 @@ const requestStateKeys: Record<RequestState, TranslationKey> = {
   failed: 'state.failed',
 }
 
-// active 判断请求是否仍在排队或运行
 function active(request: RequestSummary): boolean {
   return request.state === 'queued' || request.state === 'running'
 }
 
 const activeCount = computed(() => visibleRequests.value.filter(active).length)
 
-// now 是有活动请求时每秒更新的当前时间
 const now = ref(Date.now())
 let ticker: number | undefined
 watch(
@@ -178,7 +175,6 @@ watch(
 )
 onUnmounted(() => window.clearInterval(ticker))
 
-// phaseText 返回活动请求所处阶段与该阶段的计时
 function phaseText(request: RequestSummary): string {
   const [key, since] =
     request.state === 'queued'
@@ -190,7 +186,6 @@ function phaseText(request: RequestSummary): string {
   return t(key).replace('{duration}', formatLogNumber(seconds, locale.value, 0, 'second'))
 }
 
-// timeFormat 是当前语言的请求时间格式
 const timeFormat = computed(
   () =>
     new Intl.DateTimeFormat(locale.value, {
@@ -202,19 +197,17 @@ const timeFormat = computed(
     }),
 )
 
-// formatTime 根据当前语言显示请求时间
 function formatTime(value: string): string {
   return timeFormat.value.format(new Date(value))
 }
 
-// refresh 请求刷新数据，图标短暂旋转确认点击
+// refresh 请求刷新数据，请求期间锁定防连点，转圈跟随真实请求完成态
 function refresh(): void {
-  refreshing.value = true
+  if (props.refreshing || refreshLocked) return
+  refreshLocked = true
   emit('refresh')
-  window.setTimeout(() => (refreshing.value = false), 600)
 }
 
-// cancelRequest 停止活动请求并刷新摘要
 async function cancelRequest(request: RequestSummary): Promise<void> {
   cancelling.value = request.id
   try {
@@ -227,7 +220,6 @@ async function cancelRequest(request: RequestSummary): Promise<void> {
   }
 }
 
-// clearCooldown 手动清除详情中的冷却，成功后关闭详情并刷新列表
 async function clearCooldown(cooldown: Cooldown): Promise<void> {
   clearing.value = true
   try {
@@ -242,7 +234,7 @@ async function clearCooldown(cooldown: Cooldown): Promise<void> {
   }
 }
 
-// openBulkClear 按账户与作用范围去重当前筛选出的冷却并打开确认对话框
+// openBulkClear 按 (account_id, scope) 去重，避免账户级冷却（scope='*'）重复调用清除接口
 function openBulkClear(): void {
   const list = visibleCooldowns.value
   if (list.length === 0) return
@@ -265,7 +257,6 @@ function openBulkClear(): void {
   }
 }
 
-// confirmBulkClear 限并发调用逐条清除接口，结束后提示成功与失败条数
 async function confirmBulkClear(): Promise<void> {
   const snapshot = bulkConfirm.value
   if (snapshot === null || bulkClearing.value) return
@@ -319,14 +310,20 @@ async function confirmBulkClear(): Promise<void> {
         :aria-label="t('accounts.search')"
         :placeholder="t('accounts.search')"
         class="min-w-0 flex-[1_1_12rem] rounded-md border border-line bg-canvas px-3 py-1.5 text-sm text-white focus:border-blue-500 focus:outline-none sm:w-56 sm:flex-none"
+        @keydown.esc="
+          clearSearchOnEscape($event, () => {
+            search = ''
+          })
+        "
       />
       <button
         class="flex items-center gap-2 rounded border border-line bg-raised px-4 py-2 text-sm font-medium text-gray-200 transition hover:bg-line disabled:opacity-50"
         type="button"
-        :aria-busy="refreshing"
+        :disabled="props.refreshing"
+        :aria-busy="props.refreshing"
         @click="refresh"
       >
-        <UiIcon name="refresh" :size="15" :class="{ 'animate-spin': refreshing }" />
+        <UiIcon name="refresh" :size="15" :class="{ 'animate-spin': props.refreshing }" />
         {{ t('app.refresh') }}
       </button>
     </header>
@@ -336,24 +333,26 @@ async function confirmBulkClear(): Promise<void> {
       <article
         class="flex min-h-0 flex-col overflow-hidden rounded-lg border border-line bg-panel max-md:max-h-[70vh]"
       >
-        <div class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
-          <h3 class="text-sm font-semibold text-gray-200">{{ t('cooldowns.title') }}</h3>
-          <span class="min-w-[2ch] font-mono text-xs text-gray-500">{{
-            visibleCooldowns.length
-          }}</span>
-          <UiSelect
-            v-model="cooldownModel"
-            :aria-label="t('requests.filterModel')"
-            class="min-w-0 max-w-64 rounded-md border border-line bg-canvas px-2 py-1 text-xs text-gray-200"
-          >
-            <option value="">{{ t('requests.allModels') }}</option>
-            <option v-for="model in cooldownModels" :key="model" :value="model">{{ model }}</option>
-          </UiSelect>
-          <div
-            v-if="categories.length > 1 || visibleCooldowns.length > 0"
-            class="ml-auto flex flex-wrap items-center gap-1"
-          >
-            <template v-if="categories.length > 1">
+        <div class="flex items-start gap-2 border-b border-line px-4 py-3">
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold text-gray-200">{{ t('cooldowns.title') }}</h3>
+            <span class="min-w-[2ch] font-mono text-xs text-gray-500">{{
+              visibleCooldowns.length
+            }}</span>
+            <UiSelect
+              v-model="cooldownModel"
+              :aria-label="t('requests.filterModel')"
+              class="min-w-0 max-w-64 rounded-md border border-line bg-canvas px-2 py-1 text-xs text-gray-200"
+            >
+              <option value="">{{ t('requests.allModels') }}</option>
+              <option v-for="model in cooldownModels" :key="model" :value="model">
+                {{ model }}
+              </option>
+            </UiSelect>
+            <div
+              v-if="categories.length > 1"
+              class="flex max-h-16 flex-wrap items-center gap-1 overflow-y-auto [scrollbar-width:thin]"
+            >
               <button
                 v-for="[category, count] in [['', modelCooldowns.length] as const, ...categories]"
                 :key="category || 'all'"
@@ -369,18 +368,18 @@ async function confirmBulkClear(): Promise<void> {
               >
                 {{ category === '' ? t('cooldowns.all') : categoryLabel(category) }} {{ count }}
               </button>
-            </template>
-            <button
-              v-if="visibleCooldowns.length > 0"
-              type="button"
-              class="rounded border border-line bg-raised px-2 py-0.5 text-xs text-gray-200 transition hover:bg-line disabled:opacity-50"
-              :disabled="bulkClearing"
-              :aria-busy="bulkClearing"
-              @click="openBulkClear"
-            >
-              {{ t('cooldowns.clearFiltered').replace('{count}', String(visibleCooldowns.length)) }}
-            </button>
+            </div>
           </div>
+          <button
+            v-if="visibleCooldowns.length > 0"
+            type="button"
+            class="shrink-0 rounded border border-red-900/50 bg-red-900/30 px-2.5 py-1 text-xs whitespace-nowrap text-red-400 tabular-nums transition hover:bg-red-900/50 disabled:opacity-50 in-data-[theme=light]:border-red-500/40 in-data-[theme=light]:bg-red-500/10 in-data-[theme=light]:text-red-200 in-data-[theme=light]:hover:bg-red-500/20"
+            :disabled="bulkClearing"
+            :aria-busy="bulkClearing"
+            @click="openBulkClear"
+          >
+            {{ t('cooldowns.clearFiltered').replace('{count}', String(visibleCooldowns.length)) }}
+          </button>
         </div>
         <div
           v-if="cooldownError"
@@ -510,7 +509,7 @@ async function confirmBulkClear(): Promise<void> {
             }}</time>
             <button
               v-if="active(request)"
-              class="shrink-0 rounded border border-red-900/50 bg-red-900/30 px-3 py-1 text-xs text-red-400 transition hover:bg-red-900/50 disabled:opacity-50"
+              class="shrink-0 rounded border border-red-900/50 bg-red-900/30 px-3 py-1 text-xs text-red-400 transition hover:bg-red-900/50 disabled:opacity-50 in-data-[theme=light]:border-red-500/40 in-data-[theme=light]:bg-red-500/10 in-data-[theme=light]:text-red-200 in-data-[theme=light]:hover:bg-red-500/20"
               type="button"
               :disabled="cancelling !== ''"
               :aria-busy="cancelling === request.id"

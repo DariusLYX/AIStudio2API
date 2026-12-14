@@ -23,6 +23,8 @@ import (
 
 type accessLogContextKey struct{}
 
+// accessLogMetadata 在单次 HTTP 请求生命周期内汇总访问日志字段，由 requestLoggingMiddleware 注入 ctx
+// mu 保护结构体全部可变字段；start 释放 mu 后再回调 admin.RecordAccessStart
 type accessLogMetadata struct {
 	mu                     sync.Mutex
 	admin                  AdminService
@@ -40,6 +42,11 @@ type accessLogMetadata struct {
 	failureStatus          int
 	firstEvent             time.Duration
 	firstOutput            int64
+	lastOutput             time.Duration
+	outputChunks           int
+	reasoningChunks        int
+	maxChunkGap            time.Duration
+	nonStream              bool
 	trailingError          string
 	upstreamBytes          int64
 	usage                  *aistudio.Usage
@@ -61,6 +68,7 @@ type accessLogMetadata struct {
 	queueWait              time.Duration
 	proof                  ProofTiming
 	attempts               []RequestAttempt
+	upstreamCalls          []UpstreamCall
 	authorized             bool
 	apiKey                 string
 }
@@ -127,7 +135,8 @@ func (metadata *accessLogMetadata) start(force bool) {
 	}
 }
 
-// finished 返回请求结束时的访问日志，status 为写出的 HTTP 状态，disconnected 表示客户端连接已关闭
+// finished 生成请求结束时的访问日志快照，status 为已写出的 HTTP 状态码，disconnected 表示客户端连接已断开
+// 客户端断开且未 Detach 时状态记为 499，响应头已以 200 提交的失败取 failureStatus，并为未定态的 upstreamCalls 补全终态
 func (metadata *accessLogMetadata) finished(status int, disconnected bool) AccessLog {
 	metadata.mu.Lock()
 	defer metadata.mu.Unlock()
@@ -136,8 +145,24 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	} else if status < http.StatusBadRequest && metadata.failureStatus >= http.StatusBadRequest {
 		status = metadata.failureStatus
 	}
+	calls := slices.Clone(metadata.upstreamCalls)
+	for i := range calls {
+		if calls[i].State != "" {
+			continue
+		}
+		if status == 499 || len(calls) > 1 {
+			calls[i].State = "cancelled"
+		} else if status >= http.StatusBadRequest || metadata.err != "" {
+			calls[i].State = "failed"
+		} else {
+			calls[i].State = "completed"
+		}
+	}
 	return AccessLog{
-		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput, TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, Proof: metadata.proof,
+		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput,
+		LastOutput: metadata.lastOutput, OutputChunks: metadata.outputChunks, ReasoningChunks: metadata.reasoningChunks, MaxChunkGap: metadata.maxChunkGap,
+		NonStream:     metadata.nonStream,
+		TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
 		ReplyTool: metadata.replyTool, ReplyToolCalls: metadata.replyToolCalls, ReplyToolContinuations: metadata.replyToolContinuations,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
@@ -145,11 +170,10 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
-// id 返回请求日志使用的请求 ID
 func (metadata *accessLogMetadata) id() string {
 	metadata.mu.Lock()
 	defer metadata.mu.Unlock()
@@ -186,7 +210,6 @@ func markAccessLogAuthorized(ctx context.Context, apiKey string) {
 	}
 }
 
-// accessLogAPIKey 返回请求已记下的 API key 标识
 func accessLogAPIKey(ctx context.Context) string {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -230,7 +253,7 @@ func AddAccessLogProof(ctx context.Context, timing ProofTiming) {
 	}
 }
 
-// SetAccessLogFirstEvent 写入首个上游语义事件耗时与该事件所在帧已累计的思考与回复 token 数
+// SetAccessLogFirstEvent 写入首个上游语义事件耗时与该事件所在帧已累计的思考与回复 token 数，仅首次调用生效
 func SetAccessLogFirstEvent(ctx context.Context, firstEvent time.Duration, firstOutput int64) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -242,7 +265,7 @@ func SetAccessLogFirstEvent(ctx context.Context, firstEvent time.Duration, first
 	}
 }
 
-// SetAccessLogGenerationConfig 写入生成请求采用的参数
+// SetAccessLogGenerationConfig 将请求标记为生成请求并记录温度、TopP、思考与最大输出参数
 func SetAccessLogGenerationConfig(ctx context.Context, config aistudio.GenerationConfig) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -255,7 +278,7 @@ func SetAccessLogGenerationConfig(ctx context.Context, config aistudio.Generatio
 	}
 }
 
-// SetAccessLogGenerationInput 写入生成请求输入摘要
+// SetAccessLogGenerationInput 统计生成请求的输入消息、字符、媒体与文件数，并同步 requestID
 func SetAccessLogGenerationInput(ctx context.Context, request aistudio.GenerateRequest) {
 	metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata)
 	if !ok {
@@ -270,7 +293,7 @@ func SetAccessLogGenerationInput(ctx context.Context, request aistudio.GenerateR
 			textChars += utf8.RuneCountInString(part.Text)
 			if part.InlineData != nil {
 				media++
-				mediaBytes += int64(len(part.InlineData.Data))
+				mediaBytes += int64(part.InlineData.Size())
 			}
 			if part.ExternalMedia != nil {
 				media++
@@ -287,10 +310,12 @@ func SetAccessLogGenerationInput(ctx context.Context, request aistudio.GenerateR
 	metadata.inputMedia = media
 	metadata.inputMediaBytes = mediaBytes
 	metadata.inputFiles = files
+	if request.Unary {
+		metadata.nonStream = true
+	}
 	metadata.mu.Unlock()
 }
 
-// SetAccessLogUpstreamBytes 写入上游响应体字节数
 func SetAccessLogUpstreamBytes(ctx context.Context, bytes int64) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -330,7 +355,7 @@ func formatLogThinking(config aistudio.GenerationConfig) string {
 	return "默认"
 }
 
-// SetAccessLogTarget 写入请求实际使用的模型与账户
+// SetAccessLogTarget 写入实际模型（去掉 models/ 前缀）与账户，账户就绪时触发开始日志记录
 func SetAccessLogTarget(ctx context.Context, model string, account string) {
 	metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata)
 	if !ok {
@@ -347,7 +372,6 @@ func SetAccessLogTarget(ctx context.Context, model string, account string) {
 	metadata.start(false)
 }
 
-// SetAccessLogChannel 写入请求实际使用的上游通道
 func SetAccessLogChannel(ctx context.Context, channel string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -356,7 +380,7 @@ func SetAccessLogChannel(ctx context.Context, channel string) {
 	}
 }
 
-// SetAccessLogError 写入请求最终错误
+// SetAccessLogError 记录请求最终错误并推算 failureStatus（context.Canceled 记为 499 并标记 canceled）
 func SetAccessLogError(ctx context.Context, err error) {
 	if err == nil {
 		return
@@ -383,6 +407,30 @@ func setAccessLogFailureStatus(ctx context.Context, status int) {
 	}
 }
 
+// SetAccessLogNonStream 将请求标记为非流式或包含非流式输出块
+func SetAccessLogNonStream(ctx context.Context) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.nonStream = true
+		metadata.mu.Unlock()
+	}
+}
+
+// SetAccessLogStreamMetrics 写入输出流的末次内容时刻、分块计数、思考分块数、流中最大停顿间隔及是否出现非流式输出块
+func SetAccessLogStreamMetrics(ctx context.Context, nonStreamBlock bool, lastOutput time.Duration, outputChunks int, reasoningChunks int, maxChunkGap time.Duration) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		if nonStreamBlock {
+			metadata.nonStream = true
+		}
+		metadata.lastOutput = lastOutput
+		metadata.outputChunks = outputChunks
+		metadata.reasoningChunks = reasoningChunks
+		metadata.maxChunkGap = maxChunkGap
+		metadata.mu.Unlock()
+	}
+}
+
 // ResetAccessLogFirstOutput 在上游从头重新生成时清零首帧已累计的 token 数，重新生成的输出都在首个事件之后到达
 func ResetAccessLogFirstOutput(ctx context.Context) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
@@ -401,7 +449,6 @@ func SetAccessLogTrailingError(ctx context.Context, err error) {
 	}
 }
 
-// SetAccessLogFinishReason 写入生成请求的上游终止原因
 func SetAccessLogFinishReason(ctx context.Context, reason string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -410,7 +457,6 @@ func SetAccessLogFinishReason(ctx context.Context, reason string) {
 	}
 }
 
-// SetAccessLogGenerationResult 写入生成流的完成摘要
 func SetAccessLogGenerationResult(ctx context.Context, usage *aistudio.Usage, toolCalls int) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
@@ -452,12 +498,33 @@ func AddAccessLogReplyToolContinuation(ctx context.Context) {
 	}
 }
 
+// upstreamCallObserver 返回上游调用观察器：登记每次实际调用，返回的完成回调经 sync.Once 至多记录一次终态
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string) func(state string, rateLimited bool) {
+	return func(account, channel string) func(state string, rateLimited bool) {
+		metadata.mu.Lock()
+		index := len(metadata.upstreamCalls)
+		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Channel: channel})
+		metadata.mu.Unlock()
+		var once sync.Once
+		return func(state string, rateLimited bool) {
+			once.Do(func() {
+				metadata.mu.Lock()
+				metadata.upstreamCalls[index].State = state
+				metadata.upstreamCalls[index].RateLimited = rateLimited
+				metadata.mu.Unlock()
+			})
+		}
+	}
+}
+
 func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		metadata := &accessLogMetadata{admin: admin, method: r.Method, path: r.URL.Path, requestID: newID("req"), startedAt: started}
 		writer := &accessLogResponseWriter{ResponseWriter: w, metadata: metadata}
-		request := r.WithContext(context.WithValue(r.Context(), accessLogContextKey{}, metadata))
+		ctx := context.WithValue(r.Context(), accessLogContextKey{}, metadata)
+		ctx = aistudio.ContextWithUpstreamCallObserver(ctx, metadata.upstreamCallObserver())
+		request := r.WithContext(ctx)
 		next.ServeHTTP(writer, request)
 		if admin == nil {
 			return
@@ -492,9 +559,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// isLoopbackRequest 判断请求来自本机且没有经反向代理转发：对端与 Host 都是回环地址，不带转发头
 func isLoopbackRequest(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	return err == nil && net.ParseIP(host).IsLoopback() && loopbackHost(r.Host)
+	return !remoteRequest(r) && loopbackHost(r.Host)
 }
 
 func loopbackMiddleware(next http.Handler) http.Handler {
@@ -507,7 +574,6 @@ func loopbackMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// loopbackHost 判断 Host 或 Origin 主机名是否为 localhost 或回环地址
 func loopbackHost(host string) bool {
 	name := host
 	if hostname, _, err := net.SplitHostPort(host); err == nil {
@@ -546,7 +612,6 @@ func browserOriginMiddleware(requiredKey func() string, next http.Handler) http.
 // maxPublicBodyBytes 为公开接口请求体上限，可容纳 Base64 编码后的最大文件
 const maxPublicBodyBytes = openAIFileMaxBytes/3*4 + openAIFileRequestOverhead
 
-// bodyLimitMiddleware 限制公开接口请求体大小
 func bodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxPublicBodyBytes)
@@ -554,7 +619,8 @@ func bodyLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// requestEncodingMiddleware 按 Content-Encoding 依次解压 gzip 与 zstd 请求体，解压后的正文同样受公开接口请求体上限约束，不支持的编码返回 415
+// requestEncodingMiddleware 按 Content-Encoding 从外到内依次解压 gzip 与 zstd 请求体
+// 解压后的正文同样受 maxPublicBodyBytes 约束，不支持的编码返回 415
 func requestEncodingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := strings.Join(r.Header.Values("Content-Encoding"), ",")
@@ -615,10 +681,11 @@ func sameOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware 校验公开请求的 API key，成功后记下脱敏标识并把匹配的 key 放进请求上下文供账户池选号
-func authMiddleware(configuredKeys func() string, next http.Handler) http.Handler {
+// authMiddleware 校验公开请求的 API key，成功后记下脱敏标识并把匹配的 key 与准入时的账户范围快照放进请求上下文
+func authMiddleware(keyState func() (string, map[string][]string), next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keys := apiKeys(configuredKeys())
+		configured, accounts := keyState()
+		keys := apiKeys(configured)
 		label := ""
 		if len(keys) > 0 {
 			key, ok := matchedAPIKey(r, keys)
@@ -627,14 +694,17 @@ func authMiddleware(configuredKeys func() string, next http.Handler) http.Handle
 				return
 			}
 			label = apiKeyLabel(key)
-			r = r.WithContext(aistudio.ContextWithAPIKey(r.Context(), key))
+			ctx := aistudio.ContextWithAPIKey(r.Context(), key)
+			if scope, bound := accounts[key]; bound {
+				ctx = aistudio.ContextWithAccountScope(ctx, scope)
+			}
+			r = r.WithContext(ctx)
 		}
 		markAccessLogAuthorized(r.Context(), label)
 		next.ServeHTTP(w, r)
 	})
 }
 
-// requestedAccount 返回 X-AIStudio-Account 请求头指定的账户 ID，没有指定时为空
 func requestedAccount(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-AIStudio-Account"))
 }
@@ -667,7 +737,6 @@ func accountContextMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// apiKeys 返回逗号分隔、去掉空白的已配置 API key
 func apiKeys(configuredKeys string) []string {
 	var keys []string
 	for key := range strings.SplitSeq(configuredKeys, ",") {
@@ -678,7 +747,6 @@ func apiKeys(configuredKeys string) []string {
 	return keys
 }
 
-// apiKeyCandidates 返回请求头与 URL 中给出的 API key，去掉首尾空白
 func apiKeyCandidates(r *http.Request) []string {
 	candidates := []string{
 		r.Header.Get("X-Goog-API-Key"),
@@ -692,7 +760,6 @@ func apiKeyCandidates(r *http.Request) []string {
 	return candidates
 }
 
-// matchedAPIKey 返回请求头或 URL 中与配置相同的第一个 API key
 func matchedAPIKey(r *http.Request, keys []string) (string, bool) {
 	for _, cand := range apiKeyCandidates(r) {
 		if cand == "" {
@@ -713,7 +780,6 @@ func apiKeyLabel(key string) string {
 	return "••••" + string(runes[len(runes)-min(4, len(runes)/2):])
 }
 
-// bearerToken 返回 Authorization Bearer 凭据
 func bearerToken(authorization string) string {
 	scheme, key, ok := strings.Cut(strings.TrimSpace(authorization), " ")
 	if ok && strings.EqualFold(scheme, "Bearer") {

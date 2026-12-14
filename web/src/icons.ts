@@ -64,6 +64,7 @@ import {
   Eye,
   Image,
   AudioLines,
+  Speech,
   Captions,
   Music,
   Clapperboard,
@@ -74,7 +75,6 @@ import {
   FileText,
 } from '@lucide/vue'
 
-// icons 将界面语义名映射到 Lucide 图标
 export const icons = {
   logs: ScrollText,
   accounts: KeyRound,
@@ -138,6 +138,7 @@ export const icons = {
   eye: Eye,
   image: Image,
   speech: AudioLines,
+  voice: Speech,
   transcription: Captions,
   music: Music,
   video: Clapperboard,
@@ -153,5 +154,4 @@ export const icons = {
   boxes: Boxes,
 } as const
 
-// IconName 是界面可用的图标语义名
 export type IconName = keyof typeof icons

@@ -16,11 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
-	"github.com/google/uuid"
 )
 
 const (
@@ -40,6 +38,8 @@ const (
 	starterModule = "AgQvWc"
 	// starterDependency 是官网新对话页在 starterModule 之前加载的前端模块
 	starterDependency = "XVDWwe"
+	// starterFollowup 是官网新对话页在 starterDependency 与 starterModule 之后按需加载的前端模块
+	starterFollowup = "QrZRi"
 )
 
 // 官网新对话页界面元素的 VE 编号
@@ -58,6 +58,10 @@ const (
 	veLevel = 334163
 	// veInsert 是输入框旁插入图片、视频、音频与文件的按钮
 	veInsert = 225926
+	// veImageBlock、veImageOverlay 与 veImageAction 为图片附件块 VE（前两者跟踪可见性，后者不跟踪）
+	veImageBlock   = 253131
+	veImageAction  = 253132
+	veImageOverlay = 253133
 )
 
 // systemDetail 是系统指令卡片在对话页的元素参数
@@ -111,121 +115,38 @@ type veData struct {
 
 // MarshalJSON 按官网页面的键序编码附加数据
 func (data veData) MarshalJSON() ([]byte, error) {
-	return data.appendJSON(nil), nil
-}
-
-// appendJSON 把按官网页面键序编码的附加数据追加到 dst
-func (data veData) appendJSON(dst []byte) []byte {
-	start := len(dst)
-	dst = append(dst, '{')
-	key := func(name string) {
-		if len(dst) > start+1 {
-			dst = append(dst, ',')
-		}
-		dst = append(dst, `"`+name+`":`...)
-	}
+	wire := struct {
+		At     [][1]int64 `json:"126,omitempty"`
+		Page   any        `json:"340,omitempty"`
+		Shown  [][1]int64 `json:"618,omitempty"`
+		Detail any        `json:"1174,omitempty"`
+	}{Page: data.page, Detail: data.detail}
 	if data.at != 0 {
-		key("126")
-		dst = append(strconv.AppendInt(append(dst, "[["...), data.at, 10), "]]"...)
-	}
-	if data.page != nil {
-		key("340")
-		dst = appendScriptJSON(dst, data.page)
+		wire.At = [][1]int64{{data.at}}
 	}
 	if data.shown != 0 {
-		key("618")
-		dst = append(strconv.AppendInt(append(dst, "[["...), data.shown, 10), "]]"...)
+		wire.Shown = [][1]int64{{data.shown}}
 	}
-	if data.detail != nil {
-		key("1174")
-		dst = appendScriptJSON(dst, data.detail)
-	}
-	return append(dst, '}')
+	encoded, err := scriptJSON(wire)
+	return []byte(encoded), err
 }
 
-// appendScriptJSON 把 value 按 scriptJSON 的编码追加到 dst：界面元素事件中的 nil、整数、字符串、数组与附加数据直接追加，其余类型经 scriptJSON 编码
-func appendScriptJSON(dst []byte, value any) []byte {
-	switch value := value.(type) {
-	case nil:
-		return append(dst, "null"...)
-	case int:
-		return strconv.AppendInt(dst, int64(value), 10)
-	case int64:
-		return strconv.AppendInt(dst, value, 10)
-	case string:
-		return appendScriptString(dst, value)
-	case []any:
-		dst = append(dst, '[')
-		for index, item := range value {
-			if index > 0 {
-				dst = append(dst, ',')
-			}
-			dst = appendScriptJSON(dst, item)
-		}
-		return append(dst, ']')
-	case veData:
-		return value.appendJSON(dst)
-	default:
-		encoded, _ := scriptJSON(value)
-		return append(dst, encoded...)
-	}
-}
-
-// appendScriptString 把 text 按 encoding/json 不转义 HTML 字符时的规则编码为 JSON 字符串追加到 dst
-func appendScriptString(dst []byte, text string) []byte {
-	const hex = "0123456789abcdef"
-	dst = append(dst, '"')
-	start := 0
-	for index := 0; index < len(text); {
-		if b := text[index]; b < utf8.RuneSelf {
-			if b >= 0x20 && b != '"' && b != '\\' {
-				index++
-				continue
-			}
-			dst = append(dst, text[start:index]...)
-			switch b {
-			case '"', '\\':
-				dst = append(dst, '\\', b)
-			case '\b':
-				dst = append(dst, '\\', 'b')
-			case '\f':
-				dst = append(dst, '\\', 'f')
-			case '\n':
-				dst = append(dst, '\\', 'n')
-			case '\r':
-				dst = append(dst, '\\', 'r')
-			case '\t':
-				dst = append(dst, '\\', 't')
-			default:
-				dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0xf])
-			}
-			index++
-			start = index
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[index:])
-		if r == utf8.RuneError && size == 1 {
-			dst = append(append(dst, text[start:index]...), "\ufffd"...)
-			index += size
-			start = index
-			continue
-		}
-		if r == '\u2028' || r == '\u2029' {
-			dst = append(append(dst, text[start:index]...), '\\', 'u', '2', '0', '2', hex[r&0xf])
-			index += size
-			start = index
-			continue
-		}
-		index += size
-	}
-	return append(append(dst, text[start:]...), '"')
-}
-
-// starterSeries 是 starterModule 中一个模型系列的入门卡片，models 为官网判断页面模型属于该系列的名单
+// starterSeries 是 starterModule 中一个模型系列的入门卡片，Models 为匹配页面模型的名单
+// GalleryTag 非空时示例应用由 GetAppletGalleryConfig 按标签匹配，Carousel 表示轮播展示
 type starterSeries struct {
-	ID     string        `json:"id"`
-	Models []string      `json:"models"`
-	Cards  []starterCard `json:"cards"`
+	ID         string        `json:"id"`
+	Models     []string      `json:"models"`
+	Cards      []starterCard `json:"cards"`
+	GalleryTag string        `json:"gallery_tag,omitempty"`
+	Carousel   bool          `json:"carousel,omitempty"`
+}
+
+// galleryApplet 是 GetAppletGalleryConfig 响应中的一个画廊示例应用
+type galleryApplet struct {
+	ID      string
+	Title   string
+	Tags    []string
+	Preview string
 }
 
 // starterCard 是一张入门卡片，applet 为示例应用 ID、preview 为示例应用的预览图，提示词卡片为空
@@ -248,10 +169,142 @@ var (
 	starterAppletPattern = regexp.MustCompile(`,\s*appletId:("(?:[^"\\]|\\.)*")`)
 	// starterPreviewPattern 匹配卡片对象的预览图地址
 	starterPreviewPattern = regexp.MustCompile(`,\s*preview:("(?:[^"\\]|\\.)*")`)
+	// starterGalleryDirectPattern 匹配 examples 直接调用 _.gSa(<标签或变量>, ...) 的形式
+	starterGalleryDirectPattern = regexp.MustCompile(`^examples:[\w$.]+\((?:"([^"\\]+)"|([\w$]+))`)
+	// starterGallerySpreadPattern 匹配 examples 数组内展开 ..._.gSa(<标签或变量>) 的形式
+	starterGallerySpreadPattern = regexp.MustCompile(`\.\.\.[\w$.]+\((?:"([^"\\]+)"|([\w$]+))`)
 )
 
-// parseStarterSeries 从 starterModule 的脚本中读出以 includes 判断模型名单的各模型系列与入门卡片：先列出提示词卡片数组中的卡片，再列出 examples 中的示例应用卡片；卡片引用模块之外示例应用（没有标题）的系列不读出
-// 返回的字符串不引用 script 的内存
+// resolveStarterTagVar 解析 starterModule 中桌面端画廊标签变量的值（如 mQc=_.np()?"...-mobile":"..."）
+func resolveStarterTagVar(text, name string) string {
+	pattern := regexp.MustCompile(`[,;\s]` + regexp.QuoteMeta(name) + `=(?:[^;,\n]*\?[^;,\n]*:)?("(?:[^"\\]|\\.)*")`)
+	match := pattern.FindStringSubmatch(text)
+	if match == nil {
+		return ""
+	}
+	tag, err := strconv.Unquote(match[1])
+	if err != nil {
+		return ""
+	}
+	return strings.Clone(tag)
+}
+
+// parseGalleryApplets 从 GetAppletGalleryConfig 响应提取全部画廊示例应用并按首次出现顺序去重
+// 0-based 元组字段：[0] ID、[1] 标题、[6] 标签字符串数组、[5] 或 [8] 预览图地址
+func parseGalleryApplets(body []byte) []galleryApplet {
+	var root any
+	if json.Unmarshal(body, &root) != nil {
+		return nil
+	}
+	var applets []galleryApplet
+	seen := map[string]struct{}{}
+	var walk func(node any)
+	walk = func(node any) {
+		list, ok := node.([]any)
+		if !ok {
+			return
+		}
+		if len(list) >= 9 {
+			id, okID := list[0].(string)
+			title, okTitle := list[1].(string)
+			rawTags, okTags := list[6].([]any)
+			if okID && okTitle && okTags && id != "" && title != "" {
+				tags := make([]string, 0, len(rawTags))
+				allStrings := len(rawTags) > 0
+				for _, item := range rawTags {
+					tag, ok := item.(string)
+					if !ok {
+						allStrings = false
+						break
+					}
+					tags = append(tags, tag)
+				}
+				if allStrings {
+					if _, dup := seen[id]; !dup {
+						seen[id] = struct{}{}
+						preview, _ := list[5].(string)
+						if preview == "" {
+							preview, _ = list[8].(string)
+						}
+						applets = append(applets, galleryApplet{ID: id, Title: title, Tags: tags, Preview: preview})
+					}
+					return
+				}
+			}
+		}
+		for _, child := range list {
+			walk(child)
+		}
+	}
+	walk(root)
+	return applets
+}
+
+// galleryCardsForSeries 按官网 tyi 与轮播首屏逻辑为 series 匹配画廊示例卡片，跳过与内联示例重复的 appletId
+func galleryCardsForSeries(series *starterSeries, applets []galleryApplet) []starterCard {
+	if series == nil || series.GalleryTag == "" || len(applets) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	inlineExamples := 0
+	for _, card := range series.Cards {
+		if card.Applet != "" {
+			seen[card.Applet] = struct{}{}
+			inlineExamples++
+		}
+	}
+	limit := len(applets)
+	if series.Carousel {
+		limit = max(3-inlineExamples, 0)
+	}
+	if limit == 0 {
+		return nil
+	}
+	cards := make([]starterCard, 0, min(limit, 4))
+	for _, item := range applets {
+		if _, dup := seen[item.ID]; dup || !slices.Contains(item.Tags, series.GalleryTag) {
+			continue
+		}
+		seen[item.ID] = struct{}{}
+		cards = append(cards, starterCard{Title: item.Title, Applet: item.ID, Preview: item.Preview})
+		if len(cards) >= limit {
+			break
+		}
+	}
+	return cards
+}
+
+// galleryCarouselNextCard 返回轮播系列在首屏 3 张之后的第 4 张画廊示例卡片（官网轮播约 6 秒自动前进一步时加载）
+func galleryCarouselNextCard(series *starterSeries, applets []galleryApplet) (starterCard, bool) {
+	if series == nil || !series.Carousel || series.GalleryTag == "" || len(applets) == 0 {
+		return starterCard{}, false
+	}
+	seen := map[string]struct{}{}
+	inlineExamples := 0
+	for _, card := range series.Cards {
+		if card.Applet != "" {
+			seen[card.Applet] = struct{}{}
+			inlineExamples++
+		}
+	}
+	initial := max(3-inlineExamples, 0)
+	matched := 0
+	for _, item := range applets {
+		if _, dup := seen[item.ID]; dup || !slices.Contains(item.Tags, series.GalleryTag) {
+			continue
+		}
+		seen[item.ID] = struct{}{}
+		if matched == initial {
+			return starterCard{Title: item.Title, Applet: item.ID, Preview: item.Preview}, true
+		}
+		matched++
+	}
+	return starterCard{}, false
+}
+
+// parseStarterSeries 从 starterModule 提取以 includes 判断模型名单的各系列与入门卡片
+// 先列提示词卡片再列 examples 示例卡片；跳过引用模块外示例（无标题）的系列
+// 返回的字符串均已克隆，不引用 script 底层内存
 func parseStarterSeries(script []byte) ([]starterSeries, error) {
 	text := string(script)
 	starts := starterSeriesPattern.FindAllStringSubmatchIndex(text, -1)
@@ -276,8 +329,26 @@ func parseStarterSeries(script []byte) ([]starterSeries, error) {
 			arrays = append(arrays, prompts[3]+1)
 		}
 		if position := strings.Index(block, "examples:["); position >= 0 {
-			arrays = append(arrays, position+len("examples:"))
+			open := position + len("examples:")
+			arrays = append(arrays, open)
+			exSlice := block[open:jsSpan(block, open)]
+			if gm := starterGallerySpreadPattern.FindStringSubmatch(exSlice); gm != nil {
+				if gm[1] != "" {
+					series.GalleryTag = strings.Clone(gm[1])
+				} else if gm[2] != "" {
+					series.GalleryTag = resolveStarterTagVar(text, gm[2])
+				}
+			}
+		} else if position := strings.Index(block, "examples:"); position >= 0 {
+			if gm := starterGalleryDirectPattern.FindStringSubmatch(block[position:]); gm != nil {
+				if gm[1] != "" {
+					series.GalleryTag = strings.Clone(gm[1])
+				} else if gm[2] != "" {
+					series.GalleryTag = resolveStarterTagVar(text, gm[2])
+				}
+			}
 		}
+		series.Carousel = strings.Contains(block, `:"carousel"`)
 		complete := true
 		for _, open := range arrays {
 			array := block[open:jsSpan(block, open)]
@@ -367,6 +438,17 @@ func starterModuleURLs(document pageDocument) (dependency, module string, err er
 	return "", "", fmt.Errorf("AI Studio 页面缺少 exm=_b 的预载模块")
 }
 
+// starterFollowupURL 由 starterModule 地址推出其后按需加载的 starterFollowup 模块地址
+func starterFollowupURL(module string) string {
+	fromExm := "/exm=" + starterDependency + ",_b/"
+	suffix := "/m=" + starterModule
+	if !strings.Contains(module, fromExm) || !strings.HasSuffix(module, suffix) {
+		return ""
+	}
+	toExm := "/exm=" + starterModule + "," + starterDependency + ",_b/"
+	return strings.Replace(strings.TrimSuffix(module, suffix), fromExm, toExm, 1) + "/m=" + starterFollowup
+}
+
 // loadStarters 像官网新对话页一样以脚本请求并发载入 starterDependency 与 starterModule，读出页面模型的入门卡片
 func (runtime *goWAARuntime) loadStarters(ctx context.Context, dependency, module string) {
 	errs := make([]error, 2)
@@ -384,7 +466,9 @@ func (runtime *goWAARuntime) loadStarters(ctx context.Context, dependency, modul
 	runtime.elements.starters(runtime.pageCache.starters(module))
 }
 
-// pageElements 是一次页面载入的官网界面元素日志（2712）：记录页面载入、元素曝光与可见、点击 Run 与 Rerun 和回答结束，每批从第一条事件起 pageElementsDelay 后以 gzip 正文发出
+// pageElements 是一次页面载入的官网界面元素日志（2712），规则见 aistudio/waa/waa.md「与官网会话的差异」
+// mu 保护 mu 以下全部可变字段及关联 pageTurn/pageChips
+// 锁序：mu -> elementsMu / session.mu / storage.mu / pageCache.mu / bgMu
 type pageElements struct {
 	send   func(clearcutShape, []byte)
 	locale string
@@ -409,16 +493,23 @@ type pageElements struct {
 	// shellAt 是页面框架元素的曝光时刻，shellDone 表示已曝光
 	shellAt   time.Time
 	shellDone bool
-	// mainAt 是主体元素的曝光时刻，权益与模型目录返回前为零值，mainTier 是从主体元素起写入上下文的权益串
-	mainAt   time.Time
-	mainTier string
+	// mainAt 是主体元素的曝光时刻，权益与模型目录返回前为零值，mainShown 表示主体已曝光，mainTier 是从主体元素起写入上下文的权益串
+	mainAt    time.Time
+	mainShown bool
+	mainTier  string
 	// tracked 是页面框架中跟踪可见性元素的序号与 VE，trackedSeen 表示它们已进入视口
 	tracked     [][2]int
 	trackedSeen bool
 	// series 是页面模型所属的入门卡片系列，cardsAt 非零时入门卡片已到渲染时刻、等待 series
-	series  *starterSeries
-	cardsAt time.Time
-	cards   bool
+	series            *starterSeries
+	cardsAt           time.Time
+	cards             bool
+	galleryApplets    []galleryApplet
+	galleryRequested  bool
+	galleryCardsShown bool
+	// needGallery 在主体渲染且页面模型所属系列引用画廊示例时触发一次后台 GetAppletGalleryConfig 请求；onMainShown 在主体渲染发出字体请求后回调
+	needGallery func()
+	onMainShown func()
 	// exposed 是各元素最近一次曝光的序号，点击引用它
 	exposed map[int]int
 	// level 是思考档位下拉框的当前值，页面模型没有思考档位时为 0
@@ -440,15 +531,15 @@ type pageElements struct {
 	rows       map[string]int
 	listed     []panelRow
 	listScroll float64
-	// viewport 与 width 是页面视口的高度与宽度
+	// viewport 与 width 是页面视口的高度与宽度（CSS 像素）
 	viewport, width float64
-	// thoughtsRendered 表示本页已渲染过思考面板
-	thoughtsRendered bool
 	// answers 是本页已完成的回答数
 	answers int
 	// chips 是上次点击 Run 之后输入框中附件的 CountTokens，还没有时为 nil
 	chips   *pageChips
 	pending *pageTurn
+	// imageFiles 是本页经 Drive 上传的图片附件文件 ID 集合，供渲染回答占位时区分图片与非图片附件
+	imageFiles map[string]bool
 	// scanned 是 VE 记录器上一次扫描曝光元素的时刻，scanQueued 表示节流窗口结束时还有一次扫描
 	scanned    time.Time
 	scanQueued bool
@@ -466,8 +557,6 @@ const (
 	pageRenderMain
 	// pageRenderCards 是入门卡片
 	pageRenderCards
-	// pageRenderThoughts 是回答中的思考面板
-	pageRenderThoughts
 )
 
 // rendered 在页面某部分渲染时请求其中的资源；调用方持有 mu
@@ -480,17 +569,17 @@ func (log *pageElements) rendered(part pageRenderPart, images []string) {
 // newPageElements 建立页面载入的界面元素日志：window 为浏览器窗口 ID，experiments 为页面 WIZ 数据的实验 ID
 func newPageElements(send func(clearcutShape, []byte), locale string, zone *time.Location, experiments []int64, window string, language string, model string) *pageElements {
 	return &pageElements{
-		send: send, locale: locale, zone: zone, model: model, exposed: map[int]int{}, rows: map[string]int{},
-		context: []any{nil, nil, nil, nil, experiments, pageElementsPath, window, nil, language, nil, pageElementsHost, uuid.NewString()},
+		send: send, locale: locale, zone: zone, model: model, exposed: map[int]int{}, rows: map[string]int{}, width: chatColumn + chatSides,
+		context: []any{nil, nil, nil, nil, experiments, pageElementsPath, window, nil, language, nil, pageElementsHost, newUUIDv4()},
 	}
 }
 
 // pageWindowID 返回官网页面存入 sessionStorage 的浏览器窗口 ID
 func pageWindowID() string {
-	return strings.ToUpper(uuid.NewString())
+	return strings.ToUpper(newUUIDv4())
 }
 
-// ref 返回事件引用
+// ref 返回事件引用 [[origin(微秒), 0, 0], seq]；调用方持有 mu
 func (log *pageElements) ref(seq int) []any {
 	return []any{[]any{log.origin, 0, 0}, seq}
 }
@@ -523,7 +612,9 @@ func (log *pageElements) record(at time.Time, body func(seq int) []any) int {
 	head := append(strconv.AppendInt([]byte{'['}, now.UnixMilli(), 10), ",null,null,null,null,null,null,"...)
 	tail := strconv.AppendInt([]byte(",null,null,null,null,null,null,"), int64(-offset), 10)
 	tail = strconv.AppendInt(append(tail, ",null,null,null,null,null,"...), int64(log.seq), 10)
-	tail = append(appendScriptString(append(tail, ",null,null,"...), string(appendScriptJSON(nil, body(log.seq)))), ']')
+	encodedBody, _ := scriptJSON(body(log.seq))
+	encodedLiteral, _ := scriptJSON(encodedBody)
+	tail = append(append(append(tail, ",null,null,"...), encodedLiteral...), ']')
 	log.batch = append(log.batch, encodedEvent{head: head, context: log.contextJSON, tail: tail})
 	if log.timer == nil {
 		log.due = now.Add(pageElementsDelay)
@@ -578,7 +669,7 @@ type encodedEvent struct {
 	head, context, tail []byte
 }
 
-// pageEvent 记录页面事件
+// pageEvent 记录页面事件；调用方持有 mu
 func (log *pageElements) pageEvent(ve int, at time.Time, page any) int {
 	return log.record(at, func(seq int) []any {
 		element := append([]any{ve, nil, 1}, make([]any, 11)...)
@@ -587,7 +678,7 @@ func (log *pageElements) pageEvent(ve int, at time.Time, page any) int {
 	})
 }
 
-// shown 记录元素曝光并记下它的序号，tracked 为跟踪可见性的元素
+// shown 记录元素曝光并记下序号，tracked 表示跟踪可见性；调用方持有 mu
 func (log *pageElements) shown(ve int, at time.Time, detail any, tracked bool) int {
 	seq := log.record(at, func(seq int) []any {
 		element := []any{ve, veData{shown: at.UnixMilli(), detail: detail}}
@@ -630,7 +721,7 @@ func scanFrame(scan time.Time) time.Time {
 	return scan.Add(time.Duration(15+scan.UnixMilli()%30) * time.Millisecond)
 }
 
-// visible 记录跟踪元素进入视口
+// visible 记录跟踪元素进入视口；调用方持有 mu
 func (log *pageElements) visible(target int, ve int, at time.Time) int {
 	return log.record(at, func(seq int) []any {
 		state := []any{[]any{[]any{[]any{nil, []any{0, ve}, log.ref(target)}, 1, nil, at.UnixMilli() * 1000}}}
@@ -638,7 +729,7 @@ func (log *pageElements) visible(target int, ve int, at time.Time) int {
 	})
 }
 
-// clicked 记录对 target 处元素的点击
+// clicked 记录对 target 处元素的点击；调用方持有 mu
 func (log *pageElements) clicked(target int, ve int, detail any, at time.Time) int {
 	return log.record(at, func(seq int) []any {
 		element := []any{ve}
@@ -718,6 +809,9 @@ func (log *pageElements) load(interactive time.Time) {
 
 // showShell 曝光页面框架元素，主体元素的渲染时刻已定时随后安排主体元素；调用方持有 mu
 func (log *pageElements) showShell() {
+	if log.shellDone {
+		return
+	}
 	for _, ve := range pageTrackedElements {
 		log.tracked = append(log.tracked, [2]int{log.shown(ve, log.shellAt, nil, true), ve})
 	}
@@ -728,12 +822,13 @@ func (log *pageElements) showShell() {
 	log.rendered(pageRenderShell, nil)
 	seen := log.shellAt.Add(time.Duration(405+rand.IntN(10)) * time.Millisecond)
 	log.later(seen, func() { log.showTracked(seen) })
-	if !log.mainAt.IsZero() {
+	if !log.mainAt.IsZero() && !log.mainShown {
 		log.after(log.mainAt, log.showMain)
 	}
 }
 
-// showTracked 记录页面框架中跟踪可见性的元素在 at 进入视口，每页一次：官网 60 Hz 页面在框架曝光约 0.41 s 后，主体元素先渲染时在其后 4–6 ms；调用方持有 mu
+// showTracked 记录页面框架跟踪元素在 at 进入视口，每页仅执行一次；调用方持有 mu
+// 框架曝光约 405–414 ms 后触发，主体先渲染时在其后 4–6 ms 提前触发
 func (log *pageElements) showTracked(at time.Time) {
 	if log.trackedSeen {
 		return
@@ -744,7 +839,21 @@ func (log *pageElements) showTracked(at time.Time) {
 	}
 }
 
-// catalog 在权益与模型目录返回（at）后定下新对话页主体元素的渲染时刻，不早于页面框架：tier 为官网权益串，免费账户为空，models 为页面 ListModels 中各模型的名称与默认思考档位，思考档位取页面模型的默认档位
+// setInitialModel 在页面载入取得 ListModels 并按官网顺序确定实际页面模型后更新模型名，必须在 catalog 之前调用
+func (log *pageElements) setInitialModel(model string) {
+	if model == "" {
+		return
+	}
+	log.mu.Lock()
+	log.model = model
+	if len(log.allSeries) > 0 {
+		log.series = modelSeries(log.allSeries, log.model)
+	}
+	log.mu.Unlock()
+}
+
+// catalog 在权益与模型目录返回（at）后定下新对话页主体渲染时刻（at 后 30–104 ms，不早于 shellAt）
+// tier 为官网权益串（免费账户为空），models 为页面 ListModels 解析结果，思考档位取当前页面模型默认值
 func (log *pageElements) catalog(at time.Time, tier string, models []catalogModel) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -753,17 +862,23 @@ func (log *pageElements) catalog(at time.Time, tier string, models []catalogMode
 	}
 	log.models = models
 	log.mainTier = tier
-	log.mainAt = at.Add(time.Duration(390+rand.IntN(20)) * time.Millisecond)
+	log.mainAt = at.Add(time.Duration(30+rand.IntN(75)) * time.Millisecond)
 	if log.mainAt.Before(log.shellAt) {
 		log.mainAt = log.shellAt
 	}
-	if log.shellDone {
+	if log.shellDone && !log.mainShown {
 		log.after(log.mainAt, log.showMain)
 	}
 }
 
-// showMain 曝光新对话页主体元素（免费账户先曝光侧栏的升级卡片），入门卡片已载入时有一半机会随第一个元素同时曝光，再安排跟踪元素的可见与其余入门卡片；调用方持有 mu
+// showMain 曝光新对话页主体元素并触发画廊请求；调用方持有 mu
+// 免费账户先曝光升级卡片；页面模型需付费时曝光付费提示，无入门系列时曝光分类卡片
+// 入门卡片已载入时有一半机会随首个元素同时曝光，随后安排跟踪元素可见与其余入门卡片
 func (log *pageElements) showMain() {
+	if log.mainShown {
+		return
+	}
+	log.mainShown = true
 	main := log.mainAt
 	log.tier = log.mainTier
 	if log.tier == "" {
@@ -771,8 +886,25 @@ func (log *pageElements) showMain() {
 	}
 	log.shown(pageMainFirst, main, nil, false)
 	log.rendered(pageRenderMain, nil)
-	if log.series != nil && rand.IntN(2) == 0 {
+	if log.onMainShown != nil {
+		log.onMainShown()
+	}
+	if log.series != nil && log.series.GalleryTag != "" {
+		log.ensureGalleryLocked()
+	}
+	paid := log.paidNotice()
+	switch {
+	case paid:
+		log.shown(vePaidNotice, main, nil, false)
+		log.cards = true
+		if log.series != nil && log.series.GalleryTag != "" && len(log.galleryApplets) > 0 {
+			log.showGalleryCards(main)
+		}
+	case log.series != nil && rand.IntN(2) == 0:
 		log.showCards(main)
+	case len(log.allSeries) > 0 && log.series == nil:
+		log.showCategories(main)
+		log.cards = true
 	}
 	log.showMainElements(main)
 	visible := main.Add(time.Duration(4+rand.IntN(3)) * time.Millisecond)
@@ -784,8 +916,16 @@ func (log *pageElements) showMain() {
 		cards := main.Add(time.Duration(260+rand.IntN(750)) * time.Millisecond)
 		log.after(cards, func() {
 			log.cardsAt = cards
+			if log.paidNotice() {
+				log.shown(vePaidNotice, cards, nil, false)
+				log.cards = true
+				return
+			}
 			if log.series != nil {
 				log.showCards(cards)
+			} else if len(log.allSeries) > 0 {
+				log.showCategories(cards)
+				log.cards = true
 			}
 		})
 	})
@@ -810,7 +950,8 @@ func (log *pageElements) showMainElements(at time.Time) {
 	}
 }
 
-// newChat 记录点 New chat 并确认后页面在 at 切换到新对话页：同一时刻曝光主体元素，页面模型没有入门卡片系列时先曝光各分类卡片，有时 0.40–0.45 s 后曝光入门卡片；之后的第一次回答按页面第一次回答记录
+// newChat 记录点 New chat 并确认后页面在 at 切换到新对话页，之后的回答重新按首次回答计数
+// 同一时刻曝光主体元素（无入门系列或需付费时曝光零态），有可用入门系列时在 400–449 ms 后曝光入门卡片
 func (log *pageElements) newChat(at time.Time) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -823,6 +964,7 @@ func (log *pageElements) newChat(at time.Time) {
 func (log *pageElements) showNewChat(at time.Time) {
 	log.answers = 0
 	log.cards = false
+	log.galleryCardsShown = false
 	log.shown(pageMainFirst, at, nil, false)
 	if log.series == nil || log.paidNotice() {
 		log.showZeroState(at)
@@ -839,11 +981,81 @@ const vePaidNotice = 296304
 
 // paidNotice 判断新对话页显示付费提示：免费账户的页面模型在 ListModels 中标为需要付费；调用方持有 mu
 func (log *pageElements) paidNotice() bool {
-	if log.tier != "" {
+	return log.paidNoticeFor(log.tier)
+}
+
+func (log *pageElements) paidNoticeFor(tier string) bool {
+	if tier != "" {
 		return false
 	}
 	index := slices.IndexFunc(log.models, func(item catalogModel) bool { return item.name == log.model })
 	return index >= 0 && log.models[index].paid
+}
+
+// ensureGalleryLocked 在需要画廊示例且尚未发出 GetAppletGalleryConfig 时触发后台请求；调用方持有 mu
+func (log *pageElements) ensureGalleryLocked() {
+	if log.galleryRequested || log.closed || log.needGallery == nil {
+		return
+	}
+	log.galleryRequested = true
+	go log.needGallery()
+}
+
+// gallery 在 GetAppletGalleryConfig 返回后记下画廊示例，当前页面正在显示引用画廊的系列时随即曝光对应示例卡片并加载预览图
+func (log *pageElements) gallery(applets []galleryApplet) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	log.galleryApplets = applets
+	if !log.closed && log.cards && !log.galleryCardsShown && log.series != nil && log.series.GalleryTag != "" {
+		log.showGalleryCards(time.Now())
+	}
+}
+
+// showGalleryCards 曝光当前系列从画廊匹配的示例应用卡片并请求预览图；调用方持有 mu
+func (log *pageElements) showGalleryCards(at time.Time) {
+	if log.galleryCardsShown {
+		return
+	}
+	cards := galleryCardsForSeries(log.series, log.galleryApplets)
+	if len(cards) == 0 {
+		return
+	}
+	log.galleryCardsShown = true
+	var previews []string
+	for _, card := range cards {
+		if card.Preview != "" {
+			previews = append(previews, card.Preview)
+		}
+	}
+	if len(previews) > 0 {
+		log.rendered(pageRenderCards, previews)
+	}
+	for _, card := range cards {
+		var applet any
+		if card.Applet != "" {
+			applet = []any{card.Applet}
+		}
+		log.shown(veCard, at, []any{nil, []any{log.model}, applet, nil, log.series.ID + ":" + card.Title}, false)
+	}
+	if log.series.Carousel {
+		if nextCard, ok := galleryCarouselNextCard(log.series, log.galleryApplets); ok {
+			series := log.series
+			slideAt := at.Add(time.Duration(6000+rand.IntN(200)) * time.Millisecond)
+			log.after(slideAt, func() {
+				if log.closed || log.answers > 0 || log.pending != nil || log.series != series {
+					return
+				}
+				if nextCard.Preview != "" {
+					log.rendered(pageRenderCards, []string{nextCard.Preview})
+				}
+				var applet any
+				if nextCard.Applet != "" {
+					applet = []any{nextCard.Applet}
+				}
+				log.shown(veCard, slideAt, []any{nil, []any{log.model}, applet, nil, series.ID + ":" + nextCard.Title}, false)
+			})
+		}
+	}
 }
 
 // showZeroState 在 at 曝光页面模型没有入门卡片时新对话页的内容：付费提示或各分类卡片；调用方持有 mu
@@ -855,14 +1067,22 @@ func (log *pageElements) showZeroState(at time.Time) {
 	log.showCategories(at)
 }
 
-// starters 设置 starterModule 的模型系列，入门卡片已到渲染时刻时随即曝光
+// starters 设置 starterModule 的模型系列，主体已渲染且尚未触发画廊时补发画廊请求，入门卡片已到渲染时刻时随即曝光
 func (log *pageElements) starters(series []starterSeries) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	log.allSeries = series
 	log.series = modelSeries(series, log.model)
-	if !log.closed && log.series != nil && !log.cardsAt.IsZero() {
-		log.showCards(time.Now())
+	if log.mainShown && log.series != nil && log.series.GalleryTag != "" {
+		log.ensureGalleryLocked()
+	}
+	if !log.closed && !log.cards && !log.cardsAt.IsZero() && !log.paidNotice() {
+		if log.series != nil {
+			log.showCards(time.Now())
+		} else {
+			log.showCategories(time.Now())
+			log.cards = true
+		}
 	}
 }
 
@@ -888,13 +1108,22 @@ func (log *pageElements) showCards(at time.Time) {
 			previews = append(previews, card.Preview)
 		}
 	}
-	log.rendered(pageRenderCards, previews)
+	if len(previews) > 0 {
+		log.rendered(pageRenderCards, previews)
+	}
 	for _, card := range log.series.Cards {
 		var applet any
 		if card.Applet != "" {
 			applet = []any{card.Applet}
 		}
 		log.shown(veCard, at, []any{nil, []any{log.model}, applet, nil, log.series.ID + ":" + card.Title}, false)
+	}
+	if log.series.GalleryTag != "" {
+		if len(log.galleryApplets) > 0 {
+			log.showGalleryCards(at)
+		} else {
+			log.ensureGalleryLocked()
+		}
 	}
 }
 
@@ -923,7 +1152,7 @@ func (log *pageElements) submit() {
 	}
 }
 
-// pageTurn 是一次点击后页面发出的 GenerateContent 在界面上的回答
+// pageTurn 是一次点击后页面发出的 GenerateContent 在界面上的回答，全部可变字段由 log.mu 保护
 type pageTurn struct {
 	log   *pageElements
 	rerun bool
@@ -941,8 +1170,11 @@ type pageTurn struct {
 	// chips 是这一轮输入框中附件的 CountTokens，没有附件时为 nil
 	chips  *pageChips
 	closed time.Time
-	// attachments 是最后一个 user 轮次的附件数，每个附件在对话中是单独一段
-	attachments int
+	// answeredScheduled 标记本轮已安排回答结束事件，防止重复调度
+	answeredScheduled bool
+	// attachments 是最后一个 user 轮次的附件数，每个附件在对话中是单独一段；imageAttachments 是其中的图片附件数
+	attachments      int
+	imageAttachments int
 	// thoughts 表示回答中出现了思考 Part
 	thoughts bool
 	// stopped 表示 Rerun 换成 Stop 的按钮已安排曝光，回答结束时 Run 按钮随之重新曝光
@@ -953,7 +1185,7 @@ type pageTurn struct {
 	block time.Time
 	// tracked 是 Rerun 中跟踪可见性的正文段等待曝光的扫描时刻
 	tracked time.Time
-	// height 是点击 Run 后对话各轮与回答占位不含回答正文的估算高度，answer 是已到达的回答正文，scrolled 表示这一轮已安排对话区滚动条曝光
+	// height 是点击 Run 后对话各轮与回答占位不含回答正文的估算高度（CSS 像素），answer 是已到达正文，scrolled 标记已曝光滚动条
 	height   float64
 	answer   string
 	scrolled bool
@@ -963,6 +1195,11 @@ type pageTurn struct {
 
 // turn 取走等待中的点击并按 GenerateContent 正文建立回答，没有点击时返回 nil；counting 表示请求伴随 CountTokens
 func (log *pageElements) turn(body []byte, counting bool) *pageTurn {
+	return log.turnMeta(body, nil, counting)
+}
+
+// turnMeta 取走等待中的点击建立回答，meta 非空时直接复用预解析结果，否则解析 body
+func (log *pageElements) turnMeta(body []byte, meta *GenerateBodyMeta, counting bool) *pageTurn {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	turn := log.pending
@@ -970,22 +1207,47 @@ func (log *pageElements) turn(body []byte, counting bool) *pageTurn {
 	if turn == nil {
 		return nil
 	}
-	var contents []json.RawMessage
 	turn.model = log.model
-	if fields, ok := wireArray(body); ok && len(fields) > 1 {
-		_ = json.Unmarshal(fields[0], &turn.model)
-		contents, _ = wireArray(fields[1])
-	}
 	turn.turns = 1
 	turn.height = chatTurn
-	for _, raw := range contents {
-		content, _ := wireArray(raw)
-		var role string
-		if len(content) > 1 && json.Unmarshal(content[1], &role) == nil && role == "model" {
-			turn.turns++
-			turn.height += chatThoughts
+	if meta != nil {
+		if meta.Model != "" {
+			turn.model = meta.Model
 		}
-		turn.height += chatTurn + float64(log.chatLines(wireText(content)))*chatLine
+		for _, item := range meta.Turns {
+			if item.isModel {
+				turn.turns++
+				turn.height += chatThoughts
+			}
+			turn.height += chatTurn + float64(log.chatLines(item.text))*chatLine
+		}
+		turn.attachments = meta.LastUserAttachments
+		imgCount := meta.LastUserInlineImgs
+		if len(log.imageFiles) > 0 {
+			for _, fileID := range meta.LastUserFileIDs {
+				if log.imageFiles[fileID] {
+					imgCount++
+				}
+			}
+		}
+		turn.imageAttachments = imgCount
+	} else {
+		var contents []json.RawMessage
+		if fields, ok := wireArray(body); ok && len(fields) > 1 {
+			_ = json.Unmarshal(fields[0], &turn.model)
+			contents, _ = wireArray(fields[1])
+		}
+		for _, raw := range contents {
+			content, _ := wireArray(raw)
+			var role string
+			if len(content) > 1 && json.Unmarshal(content[1], &role) == nil && role == "model" {
+				turn.turns++
+				turn.height += chatThoughts
+			}
+			turn.height += chatTurn + float64(log.chatLines(wireText(content)))*chatLine
+		}
+		turn.attachments = camoufoxnative.GenerateAttachments(body)
+		turn.imageAttachments = log.countLastUserImageAttachments(contents)
 	}
 	turn.scrolled = !turn.rerun && !turn.result && turn.height > log.viewport-chatChrome
 	turn.first = log.answers == 0
@@ -994,11 +1256,75 @@ func (log *pageElements) turn(body []byte, counting bool) *pageTurn {
 		turn.chips.turn = turn
 	}
 	turn.counting = counting
-	turn.attachments = camoufoxnative.GenerateAttachments(body)
 	return turn
 }
 
-// changed 安排页面内容在 at 时刻变化（对话区重新布局并滚动）：VE 记录器按节流扫描，show 在这次扫描完成的时刻曝光新渲染的元素，show 为 nil 时只推进节流；调用方持有 mu
+// recordImageFile 记录经 Drive 上传的图片附件文件 ID，供随后这一轮对话渲染图片附件块 VE
+func (log *pageElements) recordImageFile(id string) {
+	log.mu.Lock()
+	if log.imageFiles == nil {
+		log.imageFiles = map[string]bool{}
+	}
+	log.imageFiles[id] = true
+	log.mu.Unlock()
+}
+
+// countLastUserImageAttachments 统计最后一个 user 轮次中图片附件数（内联 image/* 或已登记的 Drive 图片文件）；调用方持有 mu
+func (log *pageElements) countLastUserImageAttachments(contents []json.RawMessage) int {
+	if len(contents) == 0 {
+		return 0
+	}
+	last, ok := wireArray(contents[len(contents)-1])
+	if !ok || len(last) == 0 {
+		return 0
+	}
+	var role string
+	if len(last) > 1 && json.Unmarshal(last[1], &role) == nil && role != "" && role != "user" {
+		return 0
+	}
+	parts, ok := wireArray(last[0])
+	if !ok {
+		return 0
+	}
+	count := 0
+	for _, rawPart := range parts {
+		part, ok := wireArray(rawPart)
+		if !ok {
+			continue
+		}
+		if len(part) > 2 {
+			if inline, ok := wireArray(part[2]); ok && len(inline) > 0 {
+				var mime string
+				if json.Unmarshal(inline[0], &mime) == nil && strings.HasPrefix(strings.ToLower(mime), "image/") {
+					count++
+					continue
+				}
+			}
+		}
+		if len(part) > 5 && len(log.imageFiles) > 0 {
+			if ref, ok := wireArray(part[5]); ok && len(ref) > 0 {
+				var fileID string
+				if json.Unmarshal(ref[0], &fileID) == nil && log.imageFiles[fileID] {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
+// showImageAttachments 按官网顺序曝光每个图片附件块（253131/253133 跟踪可见性，253132 不跟踪）
+// 调用方持有 mu
+func (turn *pageTurn) showImageAttachments(shown time.Time) {
+	for range turn.imageAttachments {
+		turn.log.shown(veImageBlock, shown, nil, true)
+		turn.log.shown(veImageOverlay, shown, nil, true)
+		turn.log.shown(veImageAction, shown, nil, false)
+	}
+}
+
+// changed 安排页面内容在 at 时刻变化并按 VE 节流扫描；调用方持有 mu
+// show 在扫描完成时刻曝光新渲染元素，为 nil 时仅推进节流窗口
 func (log *pageElements) changed(at time.Time, show func(shown time.Time)) {
 	log.later(at, func() {
 		scan := log.scan(at)
@@ -1034,6 +1360,7 @@ func (turn *pageTurn) started() {
 			log.shown(veChunkOptions, shown, nil, false)
 		}
 		if together {
+			turn.showImageAttachments(shown)
 			log.shown(243616, shown, nil, true)
 		}
 		if turn.scrolled {
@@ -1050,6 +1377,7 @@ func (turn *pageTurn) started() {
 		placeholder = scanFrame(log.scan(tracked))
 		log.later(placeholder, func() {
 			if !together {
+				turn.showImageAttachments(placeholder)
 				log.shown(243616, placeholder, nil, true)
 			}
 		})
@@ -1063,11 +1391,7 @@ func (turn *pageTurn) thought(at time.Time) {
 	defer log.mu.Unlock()
 	turn.thoughts = true
 	turn.change(at, func(shown time.Time) {
-		log.shown(veThoughts, shown, append(make([]any, 18), []any{1, 2}), false)
-		if !log.thoughtsRendered {
-			log.thoughtsRendered = true
-			log.rendered(pageRenderThoughts, nil)
-		}
+		log.shown(veThoughts, shown, append(make([]any, 20), []any{2, nil, 0, 0}), false)
 	})
 	if turn.attachments > 0 && !turn.rerun && !turn.scrolled {
 		turn.scrolled = true
@@ -1076,7 +1400,8 @@ func (turn *pageTurn) thought(at time.Time) {
 	}
 }
 
-// answerText 在 Rerun 的思考之后第一个回答正文 Part 到达（at）时渲染正文段，曝光它的更多选项按钮，跟踪可见性的正文段在节流窗口结束时曝光，这次扫描同时曝光回答结束的一组元素时排在输入区之后
+// answerText 在 Rerun 思考后首个回答正文 Part 到达（at）时渲染正文段并曝光更多选项按钮
+// 跟踪可见性的正文段（243616）在节流窗口结束时曝光，与回答结束同次扫描时排在输入区之后
 func (turn *pageTurn) answerText(at time.Time) {
 	log := turn.log
 	log.mu.Lock()
@@ -1121,7 +1446,8 @@ func (turn *pageTurn) showBlock(shown time.Time) {
 	}
 }
 
-// grew 记录点击 Run 的回答在 at 时刻又到达回答正文 text：对话内容按官网对话区排版估算第一次超出视口时对话区长出滚动条，在这次内容变化后的扫描中曝光两次（官网 60 Hz 现场的长回答在流式到超出视口时同一次扫描曝光两个 273488）；回答占位时已超出视口的这一轮不再曝光
+// grew 记录点击 Run 的回答在 at 到达增量正文 text，首次估算超出视口时在扫描中曝光两个滚动条（273488）
+// 回答占位时已超出视口、Rerun 或提交函数结果不再触发，排版参数见 aistudio/waa/waa.md「与官网会话的差异」
 func (turn *pageTurn) grew(at time.Time, text string) {
 	log := turn.log
 	log.mu.Lock()
@@ -1146,17 +1472,18 @@ func (turn *pageTurn) grew(at time.Time, text string) {
 
 // 官网对话区的排版，单位为 CSS 像素
 // chatLine 是正文行高，chatTurn 是一轮正文之外的高度，chatThoughts 是模型轮次收起的思考面板
-// chatChrome 是视口中顶栏与输入框占去的高度，chatColumn 是对话列的最大宽度
+// chatChrome 是视口中顶栏与输入框占去的高度，chatColumn 与 chatMinColumn 是对话列的最大与最小宽度
 // chatSides 是视口宽度中导航栏与运行设置面板，chatPadding 是一轮正文两侧的内边距，chatFont 是正文字号
 const (
-	chatLine     = 20
-	chatTurn     = 30
-	chatThoughts = 40
-	chatChrome   = 182
-	chatColumn   = 1000
-	chatSides    = 600
-	chatPadding  = 48
-	chatFont     = 14
+	chatLine      = 20
+	chatTurn      = 30
+	chatThoughts  = 40
+	chatChrome    = 182
+	chatColumn    = 1000
+	chatMinColumn = 220
+	chatSides     = 600
+	chatPadding   = 48
+	chatFont      = 14
 )
 
 // chatLines 返回 text 在对话区按正文字号与行宽折行的行数，每个换行另起一行；CJK 字符按全角宽度计
@@ -1164,7 +1491,7 @@ func (log *pageElements) chatLines(text string) int {
 	if text == "" {
 		return 0
 	}
-	column := min(chatColumn, log.width-chatSides) - chatPadding
+	column := max(chatMinColumn, min(chatColumn, log.width-chatSides)-chatPadding)
 	lines := 0
 	for line := range strings.SplitSeq(text, "\n") {
 		width := 0.0
@@ -1180,7 +1507,7 @@ func (log *pageElements) chatLines(text string) int {
 	return lines
 }
 
-// wireText 返回 GenerateContent 正文中一个对话轮次的正文，不含思考
+// wireText 返回 GenerateContent 正文单个对话轮次的非思考正文（0-based part[1] 文本，跳过 part[12]==1 思考）
 func wireText(content []json.RawMessage) string {
 	if len(content) == 0 {
 		return ""
@@ -1282,11 +1609,8 @@ func (turn *pageTurn) done(at time.Time) {
 		return
 	}
 	turn.closed = at
-	ready := turn.ready()
+	turn.scheduleAnswered()
 	log.mu.Unlock()
-	if ready {
-		turn.answered()
-	}
 }
 
 // count 记录伴随的 CountTokens 在 at 时刻完成、统计出 tokens 个 token，正文已关闭且附件的 CountTokens 都已返回时随即安排回答结束
@@ -1295,11 +1619,8 @@ func (turn *pageTurn) count(at time.Time, tokens int) {
 	log.mu.Lock()
 	turn.counted = at
 	turn.prompted = tokens
-	ready := turn.ready()
+	turn.scheduleAnswered()
 	log.mu.Unlock()
-	if ready {
-		turn.answered()
-	}
 }
 
 // ready 判断回答结束所需的统计都已到齐：正文已关闭，伴随的 CountTokens 与输入框中附件的 CountTokens 都已返回；调用方持有 mu
@@ -1314,7 +1635,8 @@ func (turn *pageTurn) usage(input, output, total int) {
 	turn.log.mu.Unlock()
 }
 
-// pageChips 是一次点击 Run 之前输入框中附件的 CountTokens：pending 为尚未返回的个数，tokens 为已统计出的 token 数之和，counted 为最近一个返回的时刻，turn 为点击 Run 后带这些附件的回答；由 mu 保护
+// pageChips 记录点击 Run 前输入框附件的 CountTokens 状态，由所属 pageElements.mu 保护
+// pending 为未返回数，tokens 为已统计 token 总和，counted 为最近返回时刻，turn 指向关联回答
 type pageChips struct {
 	pending int
 	tokens  int
@@ -1337,16 +1659,21 @@ func (log *pageElements) chipCounting() func(tokens int) {
 		chips.tokens += tokens
 		chips.counted = time.Now()
 		turn := chips.turn
-		ready := turn != nil && turn.ready()
-		log.mu.Unlock()
-		if ready {
-			turn.answered()
+		if turn != nil {
+			turn.scheduleAnswered()
 		}
+		log.mu.Unlock()
 	}
 }
 
-// answered 在正文关闭后 44–49 ms、伴随的 CountTokens 与附件的 CountTokens 完成后 4 ms 中最晚的时刻记录回答结束，参数为页面 token 统计在这一轮增加的输入与输出 token 数：输入为伴随 CountTokens 统计的输入框与各附件的 token 数之和，输出为可见输出，显示了思考面板时再加思考
-func (turn *pageTurn) answered() {
+// scheduleAnswered 在正文关闭后 44–49 ms 及伴随/附件 CountTokens 完成后 4 ms 中的最晚时刻记录回答结束；调用方持有 log.mu
+// 输入 token 为伴随 CountTokens 与各附件 token 之和
+// 输出 token 取可见输出，显示思考面板时改为 total - input（含思考）
+func (turn *pageTurn) scheduleAnswered() {
+	if turn.answeredScheduled || !turn.ready() {
+		return
+	}
+	turn.answeredScheduled = true
 	at := turn.closed.Add(time.Duration(44+rand.IntN(6)) * time.Millisecond)
 	if counted := turn.counted.Add(4 * time.Millisecond); counted.After(at) {
 		at = counted
@@ -1358,17 +1685,19 @@ func (turn *pageTurn) answered() {
 			at = counted
 		}
 	}
+	model := turn.model
 	log := turn.log
 	log.after(at, func() {
 		output := turn.output
 		if turn.thoughts {
 			output = turn.total - turn.input
 		}
-		log.pageEvent(veAnswered, at, []any{nil, nil, nil, nil, nil, nil, nil, nil, []any{input, output, nil, turn.model}})
+		log.pageEvent(veAnswered, at, []any{nil, nil, nil, nil, nil, nil, nil, nil, []any{input, output, nil, model}})
 	})
 }
 
-// close 像官网页面隐藏或卸载时一样发出尚未发出的事件并停止日志：每 pageElementsBeaconSize 条一个明文 sendBeacon，至多 pageElementsBeacons 个，其余以 gzip 正文发出，客户端信息标记为页面隐藏时发出
+// close 在页面隐藏或卸载时刷出剩余事件并停止日志，客户端标记为页面隐藏
+// 先按每批 pageElementsBeaconSize 条发至多 pageElementsBeacons 个明文 sendBeacon，剩余以 gzip 发出
 func (log *pageElements) close() {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -1398,7 +1727,7 @@ func (log *pageElements) close() {
 // 官网对话区中界面元素的 VE 编号
 const (
 	// veThoughts 是回答中的思考面板
-	veThoughts = 334158
+	veThoughts = 339191
 	// veScrollbar 是对话区的滚动条
 	veScrollbar = 273488
 	// veChunkOptions 是对话中每段内容的更多选项按钮
@@ -1416,13 +1745,16 @@ type catalogModel struct {
 	docs bool
 	// environment 表示模型带能力码 65（运行环境），模型面板 All 分类中该行带环境标记
 	environment bool
-	// height 是模型面板中该行的高度，card 是运行设置中该模型卡片的高度
+	// height 是模型面板中该行的高度，card 是运行设置中该模型卡片的高度（CSS 像素）
 	height, card float64
 	// paid 表示模型在免费账户上需要付费（ListModels 下标 77 为 2）
 	paid bool
+	// chat 表示模型支持 generateContent 且具备 chat_model 能力（能力码 1）
+	chat bool
 }
 
-// parseCatalogModels 按目录顺序从 ListModels 响应读出各模型的名称、默认思考档位与模型面板中的排版
+// parseCatalogModels 按目录顺序解析 ListModels 响应的各模型元数据与面板排版高度
+// 0-based 字段：[0] 名称、[7] 方法、[38] 详情、[64] 能力、[71][5] 默认档位、[74] 分类、[77] 计费
 func parseCatalogModels(body []byte) []catalogModel {
 	raw, err := io.ReadAll(newSparseJSONReader(bytes.NewReader(body)))
 	if err != nil {
@@ -1439,6 +1771,8 @@ func parseCatalogModels(body []byte) []catalogModel {
 		if len(row) == 0 || json.Unmarshal(row[0], &model.name) != nil {
 			continue
 		}
+		var methods []string
+		hasGenerate := len(row) > 7 && json.Unmarshal(row[7], &methods) == nil && slices.Contains(methods, "generateContent")
 		var thinking []json.RawMessage
 		if len(row) > 71 && json.Unmarshal(row[71], &thinking) == nil && len(thinking) > 5 {
 			_ = json.Unmarshal(thinking[5], &model.level)
@@ -1449,6 +1783,7 @@ func parseCatalogModels(body []byte) []catalogModel {
 		var capabilities []int64
 		if len(row) > 64 && json.Unmarshal(row[64], &capabilities) == nil {
 			model.environment = slices.Contains(capabilities, 65)
+			model.chat = hasGenerate && slices.Contains(capabilities, 1)
 		}
 		var details []json.RawMessage
 		var docs string
@@ -1463,6 +1798,29 @@ func parseCatalogModels(body []byte) []catalogModel {
 		models = append(models, model)
 	}
 	return models
+}
+
+// resolveInitialPageModel 按官网 H() 与 _.yz 的顺序确定新对话页实际选中的对话模型全名（models/<ID>）
+// 依次优先带对话能力的 prefModel、defaultModel 与目录首个对话模型，无可用模型时返回空串
+func resolveInitialPageModel(models []catalogModel, prefModel, defaultModel string) string {
+	hasChat := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		return slices.ContainsFunc(models, func(item catalogModel) bool { return item.name == name && item.chat })
+	}
+	if candidate := fullModelName(prefModel); hasChat(candidate) {
+		return candidate
+	}
+	if candidate := fullModelName(defaultModel); hasChat(candidate) {
+		return candidate
+	}
+	for _, item := range models {
+		if item.chat {
+			return item.name
+		}
+	}
+	return ""
 }
 
 // pageModel 返回页面当前的模型

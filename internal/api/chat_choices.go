@@ -9,22 +9,23 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// maxChatChoices 是 Chat n 的上限
 const maxChatChoices = 128
 
-// chatChoices 是一次请求按 n 并发启动的生成，任一生成失败时整个请求按首个错误失败
+// chatChoices 管理单次请求按 n 并发启动的多路生成，任一路失败即取消其余路并记录首个错误
+// once 保证 err 仅写入一次并触发 cancel；running 跟踪各上游生产协程退出
 type chatChoices struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
-	events  []<-chan aistudio.Event
+	streams []eventStream
 	err     error
 	once    sync.Once
 	running sync.WaitGroup
 }
 
-// startChatChoices 在各自 goroutine 中启动每个 choice 并立即读取其事件，非流式请求等待各 Generate 返回，流式请求等待首个就绪的 choice
+// startChatChoices 为每个 choice 启动独立生成与事件转发协程；带 Seed 时按序号递增以区分候选
+// 非流式等待全部 Generate 返回，流式仅等待首个就绪或首个错误
 func (s *server) startChatChoices(ctx context.Context, request aistudio.GenerateRequest, count int, stream bool) *chatChoices {
-	choices := &chatChoices{events: make([]<-chan aistudio.Event, count)}
+	choices := &chatChoices{streams: make([]eventStream, count)}
 	choices.ctx, choices.cancel = context.WithCancel(ctx)
 	started := make(chan error, count)
 	for index := range count {
@@ -38,12 +39,12 @@ func (s *server) startChatChoices(ctx context.Context, request aistudio.Generate
 			}
 		}
 		events := make(chan aistudio.Event)
-		choices.events[index] = events
+		choices.streams[index] = eventStream{ch: events}
 		choices.running.Add(1)
 		go func() {
 			defer choices.running.Done()
 			upstream, err := s.generate(choices.ctx, choice)
-			source := upstream
+			source := eventStream{ch: upstream}
 			if err == nil && stream {
 				source, _, err = awaitStreamStart(choices.ctx, upstream)
 			}
@@ -52,7 +53,7 @@ func (s *server) startChatChoices(ctx context.Context, request aistudio.Generate
 				failed := make(chan aistudio.Event, 1)
 				failed <- aistudio.Event{Kind: aistudio.EventError, Err: err}
 				close(failed)
-				source = failed
+				source = eventStream{ch: failed}
 			}
 			relayEvents(choices.ctx, source, events)
 			if upstream != nil {
@@ -74,14 +75,25 @@ func (s *server) startChatChoices(ctx context.Context, request aistudio.Generate
 	return choices
 }
 
-// relayEvents 经内存队列把 source 的事件转发到 out，已发出的槽位清空，队列发空时从头复用
-func relayEvents(ctx context.Context, source <-chan aistudio.Event, out chan<- aistudio.Event) {
+// relayEventBufferLimit 是 relayEvents 内存队列的事件数上限，队列满时暂停读取上游
+const relayEventBufferLimit = 256
+
+// relayEvents 经内存队列把 source 的事件转发到 out，已发出的槽位清空，队列发空时从头复用，队列达到上限时暂停读取上游
+func relayEvents(ctx context.Context, source eventStream, out chan<- aistudio.Event) {
 	var queue []aistudio.Event
-	for source != nil || len(queue) > 0 {
+	if source.hasFirst {
+		queue = append(queue, source.first)
+	}
+	upstream := source.ch
+	for upstream != nil || len(queue) > 0 {
 		var send chan<- aistudio.Event
 		var next aistudio.Event
 		if len(queue) > 0 {
 			send, next = out, queue[0]
+		}
+		receive := upstream
+		if len(queue) >= relayEventBufferLimit {
+			receive = nil
 		}
 		select {
 		case <-ctx.Done():
@@ -93,9 +105,9 @@ func relayEvents(ctx context.Context, source <-chan aistudio.Event, out chan<- a
 			} else {
 				queue = queue[1:]
 			}
-		case event, ok := <-source:
+		case event, ok := <-receive:
 			if !ok {
-				source = nil
+				upstream = nil
 				continue
 			}
 			queue = append(queue, event)
@@ -104,7 +116,6 @@ func relayEvents(ctx context.Context, source <-chan aistudio.Event, out chan<- a
 	close(out)
 }
 
-// fail 记录首个错误并取消其余生成
 func (choices *chatChoices) fail(err error) {
 	choices.once.Do(func() {
 		choices.err = err
@@ -113,14 +124,14 @@ func (choices *chatChoices) fail(err error) {
 }
 
 // run 并发消费各 choice 的事件流并按 index 返回结果
-func (choices *chatChoices) run(consume func(int, <-chan aistudio.Event) (generationResult, error)) ([]generationResult, error) {
-	results := make([]generationResult, len(choices.events))
+func (choices *chatChoices) run(consume func(int, eventStream) (generationResult, error)) ([]generationResult, error) {
+	results := make([]generationResult, len(choices.streams))
 	var wait sync.WaitGroup
-	for index, events := range choices.events {
+	for index, stream := range choices.streams {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			result, err := consume(index, events)
+			result, err := consume(index, stream)
 			if err != nil {
 				choices.fail(err)
 			}
@@ -134,7 +145,7 @@ func (choices *chatChoices) run(consume func(int, <-chan aistudio.Event) (genera
 // settle 取消未结束的生成；多个 choice 时等待各生成退出，再把访问日志的错误设为首个错误
 func (choices *chatChoices) settle(ctx context.Context) {
 	choices.cancel()
-	if len(choices.events) < 2 {
+	if len(choices.streams) < 2 {
 		return
 	}
 	choices.running.Wait()
@@ -143,7 +154,7 @@ func (choices *chatChoices) settle(ctx context.Context) {
 
 // record 在多个 choice 时把用量与工具调用数之和写入访问日志
 func (choices *chatChoices) record(ctx context.Context, results []generationResult) {
-	if len(choices.events) < 2 {
+	if len(choices.streams) < 2 {
 		return
 	}
 	toolCalls := 0
@@ -186,7 +197,6 @@ func choicesUsage(results []generationResult) *aistudio.Usage {
 	return total
 }
 
-// addModalityTokens 返回两组模态 token 数按模态相加的结果
 func addModalityTokens(base, added []aistudio.ModalityTokenCount) []aistudio.ModalityTokenCount {
 	sum := slices.Clone(base)
 	for _, count := range added {

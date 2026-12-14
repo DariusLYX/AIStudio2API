@@ -1,41 +1,68 @@
 package camoufoxnative
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/errgroup"
+	"github.com/klauspost/compress/flate"
+	"github.com/klauspost/compress/zstd"
 )
 
-const camoufoxRelease = "158.0.1-clock.2"
+const camoufoxRelease = "159.0-beta.44-stealth.2"
 
-// downloadStallTimeout 是下载连续收不到数据即判定中断的时长
+// camoufoxDownloadBaseURL 是自建 Camoufox 发行包与字体分包的下载基地址
+var camoufoxDownloadBaseURL = "https://github.com/Mag1cFall/camoufox/releases/download"
+
+// camoufoxAssetChecksums 是各平台发行包 .tar.zst 的 SHA-256 校验值
+var camoufoxAssetChecksums = map[string]string{
+	"win.x86_64": "10340f1b199ff719248d5e288bde9fae95c14dc36039e7696d4d5465b3b7320b",
+	"lin.x86_64": "5b24efae1f7cfbbc5140b2bed1d8a797d68bed83b0e336eb1f194a033784b63e",
+	"lin.arm64":  "e3f6e445f672ad82615c6113d1ee3bd860fdb09635e93c0363cfcd81b3326899",
+	"mac.x86_64": "63ec12ab00c8047ec03ccbf5a58fa13f797457908d1868950b6f47f47eb3c27d",
+	"mac.arm64":  "d477acdd03f79498d21a9ddc92395191daf2ab080a547ed28735eb7ee6caf7ed",
+}
+
+// camoufoxWinFontsRelease 与 camoufoxWinFontsAsset 是 Linux 与 macOS 跨版本复用的 Windows 指纹字体分包
+const (
+	camoufoxWinFontsRelease = "fonts-win-v1"
+	camoufoxWinFontsAsset   = "camoufox-win-fonts-v1.tar.zst"
+)
+
+// camoufoxWinFontsSHA256 是 Windows 指纹字体分包的 SHA-256 校验值
+var camoufoxWinFontsSHA256 = "b567a72274a91c42ca3f4ea9385797a83a41b529cc56913d2f01a12edcd2a43f"
+
 const downloadStallTimeout = 30 * time.Second
 
-// downloadAttempts 是 Camoufox 发行包下载最多尝试的次数，连接中断、停滞或服务端 5xx 后从已保存的末尾续传
 const downloadAttempts = 5
 
-// downloadStatusError 是发行包下载返回的 HTTP 错误状态
 type downloadStatusError int
 
 func (status downloadStatusError) Error() string {
 	return fmt.Sprintf("下载 Camoufox: HTTP %d", int(status))
 }
 
-// errDownloadStalled 表示下载连续 downloadStallTimeout 没有收到数据
 var errDownloadStalled = fmt.Errorf("连续 %d 秒没有收到数据", int(downloadStallTimeout/time.Second))
 
 // Download 是正在进行的 Camoufox 下载的已收与总字节，总字节未知时为 0
@@ -69,7 +96,6 @@ func (state *downloadState) remaining() time.Duration {
 	return time.Duration(float64(state.total-received) / float64(received-state.resumed) * float64(elapsed))
 }
 
-// activeDownload 是正在进行的 Camoufox 下载，没有下载时为 nil
 var activeDownload atomic.Pointer[downloadState]
 
 // DownloadProgress 返回正在进行的 Camoufox 下载，没有下载时 ok 为 false
@@ -117,7 +143,7 @@ var preparation struct {
 	failure error
 }
 
-// PrepareInBackground 在 Camoufox 未就绪且没有进行中的准备时开始一轮后台准备，本机没有同版本 Camoufox 时经 proxy 下载
+// PrepareInBackground 在 Camoufox 未就绪且没有进行中的准备时开始一轮后台准备
 func PrepareInBackground(proxy string) {
 	startPreparation(proxy)
 }
@@ -126,7 +152,10 @@ func PrepareInBackground(proxy string) {
 func startPreparation(proxy string) *preparationRound {
 	preparation.mu.Lock()
 	defer preparation.mu.Unlock()
-	if preparation.path != "" || preparation.round != nil {
+	if preparation.path != "" {
+		return nil
+	}
+	if preparation.round != nil {
 		return preparation.round
 	}
 	round := &preparationRound{done: make(chan struct{})}
@@ -137,20 +166,27 @@ func startPreparation(proxy string) *preparationRound {
 			slog.Error("Camoufox 准备失败", "error", round.err)
 		}
 		preparation.mu.Lock()
-		preparation.round, preparation.path, preparation.failure = nil, round.path, round.err
+		preparation.round = nil
+		if round.err == nil {
+			preparation.path = round.path
+			preparation.failure = nil
+		} else {
+			preparation.failure = round.err
+		}
 		preparation.mu.Unlock()
 		close(round.done)
 	}()
 	return round
 }
 
-// Prepare 返回同版本 Camoufox 的路径，未就绪时开始或加入进程内共用的后台准备并等到这一轮结束；ctx 结束只停止等待，不中止准备
+// Prepare 返回 Camoufox 路径，未就绪时开始或加入进程内共用的后台准备并等到完成；ctx 结束只停止等待，不中止准备
 func Prepare(ctx context.Context, proxy string) (string, error) {
 	round := startPreparation(proxy)
 	if round == nil {
 		preparation.mu.Lock()
-		defer preparation.mu.Unlock()
-		return preparation.path, nil
+		path := preparation.path
+		preparation.mu.Unlock()
+		return path, nil
 	}
 	select {
 	case <-round.done:
@@ -178,11 +214,11 @@ func ReadyPath() (string, error) {
 	return "", err
 }
 
-// PreparationState 返回 Camoufox 的准备状态，没有准备过时按本机是否已有同版本 Camoufox 报告就绪
+// PreparationState 返回 Camoufox 的准备状态
 func PreparationState() Preparation {
 	preparation.mu.Lock()
 	state := Preparation{Ready: preparation.path != "", Preparing: preparation.round != nil}
-	if preparation.failure != nil {
+	if preparation.failure != nil && !state.Ready {
 		state.Error = preparation.failure.Error()
 	}
 	preparation.mu.Unlock()
@@ -195,15 +231,16 @@ func PreparationState() Preparation {
 	return state
 }
 
-// installCamoufox 经出口代理下载当前协议传输已对齐的 Camoufox 版本
+// installCamoufox 下载并校验 camoufoxRelease，解压时将 omni.ja 重压为 DEFLATE，Linux/macOS 同时链接 Windows 字体分包
 func installCamoufox(ctx context.Context, executableName string, proxy string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	asset, err := camoufoxAssetName()
+	target, err := camoufoxTarget()
 	if err != nil {
 		return "", err
 	}
+	asset := fmt.Sprintf("camoufox-%s-%s.tar.zst", camoufoxRelease, target)
 	root, err := camoufoxInstallRoot()
 	if err != nil {
 		return "", err
@@ -212,23 +249,45 @@ func installCamoufox(ctx context.Context, executableName string, proxy string) (
 		return "", fmt.Errorf("创建 Camoufox 目录: %w", err)
 	}
 	archivePath := filepath.Join(filepath.Dir(root), asset+".part")
-	address := fmt.Sprintf("https://github.com/Mag1cFall/camoufox/releases/download/v%s/%s", camoufoxRelease, asset)
+	address := camoufoxBrowserDownloadURL(target)
 	if err := downloadCamoufoxArchive(ctx, address, archivePath, proxy); err != nil {
 		if ctx.Err() != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("%w；在 .env 的 PROXY 设置能访问 GitHub 的代理后重试，或手动下载 %s 解压到 %s", err, address, root)
+		return "", manualDownloadHint(err, address, root, runtime.GOOS)
+	}
+	expected := camoufoxAssetChecksums[target]
+	if expected == "" {
+		if ctx.Err() == nil {
+			os.Remove(archivePath)
+		}
+		return "", fmt.Errorf("校验 Camoufox 压缩包: 缺少 %s 校验值", target)
+	}
+	if err := verifyCamoufoxArchive(ctx, archivePath, expected); err != nil {
+		if ctx.Err() == nil {
+			os.Remove(archivePath)
+		}
+		return "", err
 	}
 	staging, err := os.MkdirTemp(filepath.Dir(root), ".camoufox-stage-*")
 	if err != nil {
 		return "", fmt.Errorf("创建 Camoufox 临时目录: %w", err)
 	}
 	defer os.RemoveAll(staging)
-	if err := extractCamoufoxArchive(ctx, archivePath, staging); err != nil {
+	if err := extractCamoufoxArchiveWithOmniDeflate(ctx, archivePath, staging, true); err != nil {
 		if ctx.Err() == nil {
 			os.Remove(archivePath)
 		}
 		return "", err
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		fontsRoot, err := ensureWindowsFonts(ctx, filepath.Dir(root), proxy)
+		if err != nil {
+			return "", err
+		}
+		if err := linkWindowsFonts(fontsRoot, staging, runtime.GOOS); err != nil {
+			return "", err
+		}
 	}
 	stagedExecutable := filepath.Join(staging, executableName)
 	if runtime.GOOS != "windows" {
@@ -254,7 +313,8 @@ func installCamoufox(ctx context.Context, executableName string, proxy string) (
 	return executable, nil
 }
 
-// downloadCamoufoxArchive 经出口代理把发行包写入 archivePath，文件已有部分内容时从末尾续传；连接中断、停滞或服务端 5xx 时依次等 1、2、4、8 秒后续传，最多尝试 downloadAttempts 次
+// downloadCamoufoxArchive 经 proxy 将发行包下载并续传至 archivePath
+// 遇连接中断、停滞或 5xx 时以 1s 起指数退避重试，最多 downloadAttempts 次
 func downloadCamoufoxArchive(ctx context.Context, address string, archivePath string, proxy string) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	egress := "直连"
@@ -266,7 +326,7 @@ func downloadCamoufoxArchive(ctx context.Context, address string, archivePath st
 		transport.Proxy = http.ProxyURL(proxyURL)
 		egress = proxyURL.Redacted()
 	}
-	slog.Info("正在下载 Camoufox", "version", camoufoxRelease, "platform", runtime.GOOS+"/"+runtime.GOARCH, "egress", egress)
+	slog.Info("正在下载 Camoufox", "asset", strings.TrimSuffix(filepath.Base(archivePath), ".part"), "version", camoufoxRelease, "platform", runtime.GOOS+"/"+runtime.GOARCH, "egress", egress)
 	client := &http.Client{Transport: transport}
 	for attempt := 1; ; attempt++ {
 		err := fetchCamoufoxArchive(ctx, client, address, archivePath)
@@ -337,7 +397,6 @@ func fetchCamoufoxArchive(ctx context.Context, client *http.Client, address stri
 	return nil
 }
 
-// stallCause 在下载因连续收不到数据而中止时返回 errDownloadStalled，其余情况原样返回 err
 func stallCause(ctx context.Context, err error) error {
 	if err != nil && errors.Is(context.Cause(ctx), errDownloadStalled) {
 		return errDownloadStalled
@@ -353,79 +412,695 @@ func camoufoxInstallRoot() (string, error) {
 	return root, nil
 }
 
-func camoufoxAssetName() (string, error) {
+func camoufoxTarget() (string, error) {
 	platform := map[string]string{"windows": "win", "linux": "lin", "darwin": "mac"}[runtime.GOOS]
 	architecture := map[string]string{"amd64": "x86_64", "386": "i686", "arm64": "arm64"}[runtime.GOARCH]
 	if platform == "" || architecture == "" || runtime.GOOS == "darwin" && runtime.GOARCH == "386" {
 		return "", fmt.Errorf("Camoufox 没有 %s/%s 发行包", runtime.GOOS, runtime.GOARCH)
 	}
-	return fmt.Sprintf("camoufox-%s-%s.%s.zip", camoufoxRelease, platform, architecture), nil
+	return platform + "." + architecture, nil
 }
 
-// extractCamoufoxArchive 把发行包解压到 destination：依次建出目录，文件以 CPU 数个协程并行写出，返回前等全部协程结束
-func extractCamoufoxArchive(ctx context.Context, archivePath string, destination string) error {
-	archive, err := zip.OpenReader(archivePath)
+func verifyCamoufoxArchive(ctx context.Context, archivePath string, expected string) error {
+	file, err := os.Open(archivePath)
 	if err != nil {
-		return fmt.Errorf("打开 Camoufox 压缩包: %w", err)
+		return fmt.Errorf("校验 Camoufox 压缩包: %w", err)
 	}
-	defer archive.Close()
-	group, work := errgroup.WithContext(ctx)
-	group.SetLimit(runtime.NumCPU())
-	for _, entry := range archive.File {
-		if work.Err() != nil {
-			break
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, contextReader{ctx: ctx, reader: file}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		target := filepath.Join(destination, filepath.FromSlash(entry.Name))
-		relative, err := filepath.Rel(destination, target)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			group.Wait()
-			return fmt.Errorf("Camoufox 压缩包包含无效路径 %q", entry.Name)
-		}
-		directory, mode := filepath.Dir(target), os.FileMode(0o755)
-		if entry.FileInfo().IsDir() {
-			directory, mode = target, entry.Mode()
-		}
-		if err := os.MkdirAll(directory, mode); err != nil {
-			group.Wait()
-			return err
-		}
-		if !entry.FileInfo().IsDir() {
-			group.Go(func() error { return extractCamoufoxFile(work, entry, target) })
-		}
+		return fmt.Errorf("校验 Camoufox 压缩包: %w", err)
 	}
-	if err := group.Wait(); err != nil {
-		return err
-	}
-	return ctx.Err()
-}
-
-// extractCamoufoxFile 把压缩包中的一个文件写到 target
-func extractCamoufoxFile(ctx context.Context, entry *zip.File, target string) error {
-	source, err := entry.Open()
-	if err != nil {
-		return err
-	}
-	targetFile, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, entry.Mode())
-	if err != nil {
-		source.Close()
-		return err
-	}
-	_, copyErr := io.Copy(targetFile, contextReader{ctx: ctx, reader: source})
-	closeTargetErr := targetFile.Close()
-	closeSourceErr := source.Close()
-	if copyErr != nil || closeTargetErr != nil || closeSourceErr != nil {
-		return fmt.Errorf("解压 Camoufox %s: %w", entry.Name, firstError(copyErr, closeTargetErr, closeSourceErr))
+	actual := hex.EncodeToString(hash.Sum(nil))
+	want := strings.ToLower(strings.TrimSpace(expected))
+	if actual != want {
+		return fmt.Errorf("校验 Camoufox 压缩包: 期望 %s，实际 %s", want, actual)
 	}
 	return nil
 }
 
-// contextReader 在复制过程中传播装配取消
+// omniDeflateLevel 是本地重压 omni.ja 的 klauspost/compress/flate 压缩级别，兼顾落盘体积与解压/启动速度
+const omniDeflateLevel = 6
+
+func isCamoufoxOmniPath(name string) bool {
+	cleaned := strings.TrimPrefix(strings.ReplaceAll(name, "\\", "/"), "./")
+	switch cleaned {
+	case "omni.ja", "browser/omni.ja",
+		"Camoufox.app/Contents/Resources/omni.ja",
+		"Camoufox.app/Contents/Resources/browser/omni.ja":
+		return true
+	default:
+		return false
+	}
+}
+
+// writeParallelDeflateZipFile 将临时文件 rawPath 中的 omni.ja 以有界并行流水线重压为 ZIP_DEFLATED 写入 target
+func writeParallelDeflateZipFile(ctx context.Context, rawPath string, target string, mode os.FileMode) error {
+	zr, err := zip.OpenReader(rawPath)
+	if err != nil {
+		return fmt.Errorf("打开 %s: %w", filepath.Base(target), err)
+	}
+	defer zr.Close()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return fmt.Errorf("写入 %s: %w", filepath.Base(target), err)
+	}
+	writeErr := writeParallelDeflateZip(ctx, &zr.Reader, out, filepath.Base(target))
+	closeErr := out.Close()
+	if err := firstError(writeErr, closeErr); err != nil {
+		_ = os.Remove(target)
+		return err
+	}
+	return nil
+}
+
+type deflateZipEntry struct {
+	header zip.FileHeader
+	data   []byte
+	err    error
+}
+
+type deflateZipJob struct {
+	idx   int
+	reply chan deflateZipEntry
+}
+
+// writeParallelDeflateZip 以有界并发窗口并行压缩 ZIP 条目并按原序流式写出，避免将整份 omni.ja 驻留内存
+func writeParallelDeflateZip(ctx context.Context, reader *zip.Reader, dst io.Writer, label string) error {
+	count := len(reader.File)
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 2, max(count, 1))
+	window := max(workers*2, 1)
+
+	pipeCtx, cancelPipe := context.WithCancel(ctx)
+	defer cancelPipe()
+
+	jobs := make(chan deflateZipJob, workers)
+	inFlight := make(chan chan deflateZipEntry, window)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			compressor, compErr := flate.NewWriter(io.Discard, omniDeflateLevel)
+			var plainBuf, compBuf bytes.Buffer
+			for job := range jobs {
+				job.reply <- compressOmniEntry(pipeCtx, reader.File[job.idx], compressor, compErr, &plainBuf, &compBuf, label)
+			}
+		})
+	}
+
+	var feederWG sync.WaitGroup
+	feederWG.Go(func() {
+		defer close(jobs)
+		defer close(inFlight)
+		for idx := range count {
+			reply := make(chan deflateZipEntry, 1)
+			select {
+			case inFlight <- reply:
+			case <-pipeCtx.Done():
+				return
+			}
+			select {
+			case jobs <- deflateZipJob{idx: idx, reply: reply}:
+			case <-pipeCtx.Done():
+				reply <- deflateZipEntry{err: pipeCtx.Err()}
+				return
+			}
+		}
+	})
+
+	buffered := bufio.NewWriterSize(dst, 256*1024)
+	writer := zip.NewWriter(buffered)
+	var writeErr error
+	for reply := range inFlight {
+		entry := <-reply
+		if writeErr != nil {
+			continue
+		}
+		if entry.err != nil {
+			writeErr = entry.err
+			cancelPipe()
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			writeErr = err
+			cancelPipe()
+			continue
+		}
+		header := entry.header
+		entryWriter, err := writer.CreateRaw(&header)
+		if err != nil {
+			writeErr = fmt.Errorf("写入 %s/%s: %w", label, header.Name, err)
+			cancelPipe()
+			continue
+		}
+		if len(entry.data) > 0 {
+			if _, err := entryWriter.Write(entry.data); err != nil {
+				writeErr = fmt.Errorf("写入 %s/%s: %w", label, header.Name, err)
+				cancelPipe()
+				continue
+			}
+		}
+	}
+	feederWG.Wait()
+	wg.Wait()
+	if writeErr != nil {
+		_ = writer.Close()
+		return writeErr
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("写入 %s: %w", label, err)
+	}
+	if err := buffered.Flush(); err != nil {
+		return fmt.Errorf("写入 %s: %w", label, err)
+	}
+	return nil
+}
+
+// compressOmniEntry 压缩单个 omni.ja 条目，复用调用方缓冲区
+func compressOmniEntry(ctx context.Context, entry *zip.File, compressor *flate.Writer, compErr error, plainBuf *bytes.Buffer, compBuf *bytes.Buffer, label string) deflateZipEntry {
+	if err := ctx.Err(); err != nil {
+		return deflateZipEntry{err: err}
+	}
+	if compErr != nil {
+		return deflateZipEntry{err: fmt.Errorf("初始化压缩器 %s: %w", label, compErr)}
+	}
+	header := entry.FileHeader
+	// 清除 data descriptor 位（bit 3），改由本地头直接写入已知 CRC 与尺寸
+	header.Flags &^= 0x8
+	if entry.FileInfo().IsDir() || entry.UncompressedSize64 == 0 {
+		header.Method = zip.Store
+		header.CRC32 = 0
+		header.CompressedSize64 = 0
+		header.UncompressedSize64 = 0
+		return deflateZipEntry{header: header}
+	}
+	src, err := entry.Open()
+	if err != nil {
+		return deflateZipEntry{err: fmt.Errorf("读取 %s/%s: %w", label, entry.Name, err)}
+	}
+	plainBuf.Reset()
+	if entry.UncompressedSize64 > 0 && entry.UncompressedSize64 < 64<<20 {
+		plainBuf.Grow(int(entry.UncompressedSize64))
+	}
+	_, readErr := io.Copy(plainBuf, contextReader{ctx: ctx, reader: src})
+	closeErr := src.Close()
+	if err := firstError(readErr, closeErr); err != nil {
+		if ctx.Err() != nil {
+			return deflateZipEntry{err: ctx.Err()}
+		}
+		return deflateZipEntry{err: fmt.Errorf("读取 %s/%s: %w", label, entry.Name, err)}
+	}
+	plain := plainBuf.Bytes()
+	compBuf.Reset()
+	compBuf.Grow(len(plain)/2 + 64)
+	compressor.Reset(compBuf)
+	if _, err := compressor.Write(plain); err != nil {
+		return deflateZipEntry{err: fmt.Errorf("重压 %s/%s: %w", label, entry.Name, err)}
+	}
+	if err := compressor.Close(); err != nil {
+		return deflateZipEntry{err: fmt.Errorf("重压 %s/%s: %w", label, entry.Name, err)}
+	}
+	compressed := compBuf.Bytes()
+	sum := crc32.ChecksumIEEE(plain)
+	if len(compressed) < len(plain) {
+		header.Method = zip.Deflate
+		if header.ReaderVersion < 20 {
+			header.ReaderVersion = 20
+		}
+		header.CRC32 = sum
+		header.CompressedSize64 = uint64(len(compressed))
+		header.UncompressedSize64 = uint64(len(plain))
+		// 拷贝为独立切片，防止下一条目复用 compBuf 覆盖数据并去掉多余容量
+		out := append([]byte(nil), compressed...)
+		return deflateZipEntry{header: header, data: out}
+	}
+	header.Method = zip.Store
+	header.CRC32 = sum
+	header.CompressedSize64 = uint64(len(plain))
+	header.UncompressedSize64 = uint64(len(plain))
+	out := append([]byte(nil), plain...)
+	return deflateZipEntry{header: header, data: out}
+}
+
+func camoufoxReleaseTag() string {
+	return "v" + camoufoxRelease
+}
+
+func camoufoxBrowserDownloadURL(target string) string {
+	return fmt.Sprintf("%s/%s/camoufox-%s-%s.tar.zst", camoufoxDownloadBaseURL, camoufoxReleaseTag(), camoufoxRelease, target)
+}
+
+// camoufoxWinFontsDownloadURL 返回独立 Windows 指纹字体分包的下载地址
+func camoufoxWinFontsDownloadURL() string {
+	return fmt.Sprintf("%s/%s/%s", camoufoxDownloadBaseURL, camoufoxWinFontsRelease, camoufoxWinFontsAsset)
+}
+
+func camoufoxWinFontsDir(runtimeDir string) string {
+	return filepath.Join(runtimeDir, "camoufox-win-fonts", camoufoxWinFontsRelease)
+}
+
+// manualDownloadHint 构造下载失败后的手动下载指引：Windows 提示主包，Linux 与 macOS 同时提示浏览器主包与 Windows 字体分包的地址与解压目录
+func manualDownloadHint(err error, browserAddress string, browserRoot string, hostOS string) error {
+	if hostOS == "linux" || hostOS == "darwin" {
+		fontsRoot := camoufoxWinFontsDir(filepath.Dir(browserRoot))
+		return fmt.Errorf("%w；在 .env 的 PROXY 设置能访问 GitHub 的代理后重试，或手动下载 %s 解压到 %s，并下载 %s 解压到 %s", err, browserAddress, browserRoot, camoufoxWinFontsDownloadURL(), fontsRoot)
+	}
+	return fmt.Errorf("%w；在 .env 的 PROXY 设置能访问 GitHub 的代理后重试，或手动下载 %s 解压到 %s", err, browserAddress, browserRoot)
+}
+
+// windowsFontsDirForExecutable 返回可执行文件所在浏览器包应存放 Windows 字体的目录
+func windowsFontsDirForExecutable(executable string, hostOS string) string {
+	switch hostOS {
+	case "linux":
+		return filepath.Join(filepath.Dir(executable), "fonts")
+	case "darwin":
+		return filepath.Join(filepath.Dir(filepath.Dir(executable)), "Resources", "fonts")
+	default:
+		return ""
+	}
+}
+
+// hasWindowsFontsInDir 检查指定浏览器字体目录是否已备齐 Windows 指纹字体；非 Linux/macOS 直接返回 true
+func hasWindowsFontsInDir(fontsDir string, hostOS string) bool {
+	switch hostOS {
+	case "linux":
+		data, err := os.ReadFile(filepath.Join(fontsDir, "groups.json"))
+		if err != nil {
+			return false
+		}
+		var groups struct {
+			ReadBy map[string][]string `json:"readBy"`
+		}
+		if err := json.Unmarshal(data, &groups); err != nil || len(groups.ReadBy["win"]) == 0 {
+			return false
+		}
+		for _, group := range groups.ReadBy["win"] {
+			entries, err := os.ReadDir(filepath.Join(fontsDir, group))
+			if err != nil || len(entries) == 0 {
+				return false
+			}
+		}
+		return true
+	case "darwin":
+		if _, err := os.Stat(filepath.Join(fontsDir, "TwemojiMozilla.ttf")); err != nil {
+			return false
+		}
+		entries, err := os.ReadDir(fontsDir)
+		return err == nil && len(entries) >= 2
+	default:
+		return true
+	}
+}
+
+// ensureExecutableWindowsFonts 在 Linux 与 macOS 上按需补齐已有浏览器缺失的 Windows 指纹字体
+func ensureExecutableWindowsFonts(ctx context.Context, executable string, proxy string, hostOS string) error {
+	if hostOS != "linux" && hostOS != "darwin" {
+		return nil
+	}
+	dstFonts := windowsFontsDirForExecutable(executable, hostOS)
+	if hasWindowsFontsInDir(dstFonts, hostOS) {
+		return nil
+	}
+	root, err := camoufoxInstallRoot()
+	if err != nil {
+		return err
+	}
+	fontsRoot, err := ensureWindowsFonts(ctx, filepath.Dir(root), proxy)
+	if err != nil {
+		return err
+	}
+	return linkWindowsFontsToDir(fontsRoot, dstFonts, hostOS)
+}
+
+// ensureWindowsFonts 定位或下载并解压 Linux 与 macOS 跨版本复用的 Windows 指纹字体分包
+func ensureWindowsFonts(ctx context.Context, runtimeDir string, proxy string) (string, error) {
+	fontsRoot := camoufoxWinFontsDir(runtimeDir)
+	if _, err := os.Stat(filepath.Join(fontsRoot, "groups.json")); err == nil {
+		if _, err := os.Stat(filepath.Join(fontsRoot, "TwemojiMozilla.ttf")); err == nil {
+			return fontsRoot, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(fontsRoot), 0o755); err != nil {
+		return "", fmt.Errorf("创建 Camoufox 字体目录: %w", err)
+	}
+	partPath := filepath.Join(runtimeDir, camoufoxWinFontsAsset+".part")
+	address := camoufoxWinFontsDownloadURL()
+	if err := downloadCamoufoxArchive(ctx, address, partPath, proxy); err != nil {
+		if ctx.Err() != nil {
+			return "", err
+		}
+		if target, targetErr := camoufoxTarget(); targetErr == nil {
+			return "", manualDownloadHint(err, camoufoxBrowserDownloadURL(target), filepath.Join(runtimeDir, "camoufox"), "linux")
+		}
+		return "", fmt.Errorf("%w；在 .env 的 PROXY 设置能访问 GitHub 的代理后重试，或手动下载 %s 解压到 %s", err, address, fontsRoot)
+	}
+	if camoufoxWinFontsSHA256 == "" {
+		if ctx.Err() == nil {
+			os.Remove(partPath)
+		}
+		return "", fmt.Errorf("校验 Camoufox 压缩包: 缺少字体分包校验值")
+	}
+	if err := verifyCamoufoxArchive(ctx, partPath, camoufoxWinFontsSHA256); err != nil {
+		if ctx.Err() == nil {
+			os.Remove(partPath)
+		}
+		return "", err
+	}
+	staging, err := os.MkdirTemp(filepath.Dir(fontsRoot), ".fonts-stage-*")
+	if err != nil {
+		return "", fmt.Errorf("创建 Camoufox 字体临时目录: %w", err)
+	}
+	defer os.RemoveAll(staging)
+	if err := extractCamoufoxArchive(ctx, partPath, staging); err != nil {
+		if ctx.Err() == nil {
+			os.Remove(partPath)
+		}
+		return "", err
+	}
+	if _, err := os.Stat(filepath.Join(staging, "groups.json")); err != nil {
+		return "", fmt.Errorf("Camoufox 字体分包缺少 groups.json: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(staging, "TwemojiMozilla.ttf")); err != nil {
+		return "", fmt.Errorf("Camoufox 字体分包缺少 TwemojiMozilla.ttf: %w", err)
+	}
+	if err := os.RemoveAll(fontsRoot); err != nil {
+		return "", fmt.Errorf("清理旧 Camoufox 字体目录: %w", err)
+	}
+	if err := os.Rename(staging, fontsRoot); err != nil {
+		return "", fmt.Errorf("发布 Camoufox 字体目录: %w", err)
+	}
+	os.Remove(partPath)
+	return fontsRoot, nil
+}
+
+// linkWindowsFonts 将共享 Windows 字体分包硬链接（失败时回退复制）到浏览器目录
+// Linux 保留分组目录与 groups.json，macOS 扁平放入 Resources/fonts
+func linkWindowsFonts(fontsRoot string, browserDir string, hostOS string) error {
+	switch hostOS {
+	case "linux":
+		return linkWindowsFontsToDir(fontsRoot, filepath.Join(browserDir, "fonts"), hostOS)
+	case "darwin":
+		return linkWindowsFontsToDir(fontsRoot, filepath.Join(browserDir, "Camoufox.app", "Contents", "Resources", "fonts"), hostOS)
+	default:
+		return nil
+	}
+}
+
+// linkWindowsFontsToDir 将共享 Windows 字体分包硬链接（不支持硬链接时回退复制）到目标字体目录，最后写入完整性标记文件
+func linkWindowsFontsToDir(fontsRoot string, dstFonts string, hostOS string) error {
+	switch hostOS {
+	case "linux":
+		var groupsSrc string
+		err := filepath.WalkDir(fontsRoot, func(src string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(fontsRoot, src)
+			if err != nil || rel == "." {
+				return err
+			}
+			if rel == "groups.json" {
+				groupsSrc = src
+				return nil
+			}
+			dst := filepath.Join(dstFonts, rel)
+			if entry.IsDir() {
+				return os.MkdirAll(dst, 0o755)
+			}
+			if !entry.Type().IsRegular() {
+				return nil
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if rel == "TwemojiMozilla.ttf" {
+				if _, err := os.Stat(dst); err == nil {
+					return nil
+				}
+			}
+			_ = os.Remove(dst)
+			return linkOrCopyFile(src, dst)
+		})
+		if err != nil {
+			return err
+		}
+		if groupsSrc != "" {
+			if err := os.MkdirAll(dstFonts, 0o755); err != nil {
+				return err
+			}
+			dst := filepath.Join(dstFonts, "groups.json")
+			_ = os.Remove(dst)
+			return linkOrCopyFile(groupsSrc, dst)
+		}
+		return nil
+	case "darwin":
+		if err := os.MkdirAll(dstFonts, 0o755); err != nil {
+			return err
+		}
+		var twemojiSrc string
+		err := filepath.WalkDir(fontsRoot, func(src string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() || !entry.Type().IsRegular() {
+				return walkErr
+			}
+			name := entry.Name()
+			if name == "groups.json" {
+				return nil
+			}
+			if name == "TwemojiMozilla.ttf" {
+				twemojiSrc = src
+				return nil
+			}
+			dst := filepath.Join(dstFonts, name)
+			_ = os.Remove(dst)
+			return linkOrCopyFile(src, dst)
+		})
+		if err != nil {
+			return err
+		}
+		if twemojiSrc != "" {
+			dst := filepath.Join(dstFonts, "TwemojiMozilla.ttf")
+			_ = os.Remove(dst)
+			return linkOrCopyFile(twemojiSrc, dst)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func linkOrCopyFile(src string, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("读取字体 %s: %w", src, err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("写入字体 %s: %w", dst, err)
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if err := firstError(copyErr, closeErr); err != nil {
+		_ = os.Remove(dst)
+		return fmt.Errorf("复制字体 %s: %w", dst, err)
+	}
+	return nil
+}
+
+func extractCamoufoxArchive(ctx context.Context, archivePath string, destination string) error {
+	return extractCamoufoxArchiveWithOmniDeflate(ctx, archivePath, destination, false)
+}
+
+// extractCamoufoxArchiveWithOmniDeflate 流式解压 .tar.zst
+// recompressOmni 为真时先将 omni.ja 落盘至临时文件再以有界并行流水线重压为 ZIP_DEFLATED，并在解码器离开栈帧后立即归还系统内存
+func extractCamoufoxArchiveWithOmniDeflate(ctx context.Context, archivePath string, destination string, recompressOmni bool) error {
+	pending, err := extractCamoufoxArchiveBody(ctx, archivePath, destination, recompressOmni)
+	if recompressOmni {
+		// 先释放 zstd 滑动窗口与 tar 解压缓冲，再执行 omni.ja 重压，避免两者内存峰值叠加
+		debug.FreeOSMemory()
+	}
+	if err != nil {
+		for _, item := range pending {
+			_ = os.Remove(item.rawPath)
+		}
+		return err
+	}
+	if len(pending) > 0 {
+		for idx, item := range pending {
+			repackErr := writeParallelDeflateZipFile(ctx, item.rawPath, item.target, item.mode)
+			_ = os.Remove(item.rawPath)
+			if repackErr != nil {
+				for _, rest := range pending[idx+1:] {
+					_ = os.Remove(rest.rawPath)
+				}
+				debug.FreeOSMemory()
+				return repackErr
+			}
+		}
+		debug.FreeOSMemory()
+	}
+	return nil
+}
+
+type pendingOmniRepack struct {
+	rawPath string
+	target  string
+	mode    os.FileMode
+}
+
+func extractCamoufoxArchiveBody(ctx context.Context, archivePath string, destination string, recompressOmni bool) ([]pendingOmniRepack, error) {
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return nil, fmt.Errorf("打开 Camoufox 压缩包: %w", err)
+	}
+	defer file.Close()
+	decoder, err := zstd.NewReader(
+		contextReader{ctx: ctx, reader: file},
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("打开 Camoufox 压缩包: %w", err)
+	}
+	defer decoder.Close()
+	reader := tar.NewReader(decoder)
+	buffer := make([]byte, 256*1024)
+	var pending []pendingOmniRepack
+	for {
+		if err := ctx.Err(); err != nil {
+			return pending, err
+		}
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return pending, ctx.Err()
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return pending, ctx.Err()
+			}
+			return pending, fmt.Errorf("打开 Camoufox 压缩包: %w", err)
+		}
+		target, isRoot, err := safeArchiveTarget(destination, header.Name)
+		if err != nil {
+			return pending, err
+		}
+		switch header.Typeflag {
+		case tar.TypeDir:
+			mode := header.FileInfo().Mode().Perm()
+			if mode == 0 {
+				mode = 0o755
+			}
+			if err := os.MkdirAll(target, mode|0o700); err != nil {
+				return pending, err
+			}
+		case tar.TypeReg:
+			if isRoot {
+				return pending, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return pending, err
+			}
+			mode := header.FileInfo().Mode().Perm()
+			if mode == 0 {
+				mode = 0o644
+			}
+			if recompressOmni && isCamoufoxOmniPath(header.Name) {
+				rawPath := target + ".raw.tmp"
+				if err := extractCamoufoxFile(ctx, reader, header.Name, rawPath, 0o600, buffer); err != nil {
+					_ = os.Remove(rawPath)
+					return pending, err
+				}
+				pending = append(pending, pendingOmniRepack{rawPath: rawPath, target: target, mode: mode})
+				continue
+			}
+			if err := extractCamoufoxFile(ctx, reader, header.Name, target, mode, buffer); err != nil {
+				return pending, err
+			}
+		case tar.TypeSymlink:
+			if isRoot || !safeSymlinkTarget(destination, target, header.Linkname) {
+				return pending, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return pending, err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(header.Linkname, target); err != nil {
+				return pending, fmt.Errorf("解压 Camoufox %s: %w", header.Name, err)
+			}
+		case tar.TypeLink:
+			linkTarget, linkIsRoot, err := safeArchiveTarget(destination, header.Linkname)
+			if isRoot || err != nil || linkIsRoot {
+				return pending, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return pending, err
+			}
+			_ = os.Remove(target)
+			if err := os.Link(linkTarget, target); err != nil {
+				return pending, fmt.Errorf("解压 Camoufox %s: %w", header.Name, err)
+			}
+		default:
+			return pending, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", header.Name)
+		}
+	}
+}
+
+// safeArchiveTarget 校验压缩包条目路径位于 destination 之内，拒绝绝对路径与越界父目录
+func safeArchiveTarget(destination string, name string) (string, bool, error) {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") {
+		return "", false, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", name)
+	}
+	local := filepath.FromSlash(name)
+	if filepath.IsAbs(local) || filepath.VolumeName(local) != "" {
+		return "", false, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", name)
+	}
+	target := filepath.Join(destination, local)
+	relative, err := filepath.Rel(destination, target)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", false, fmt.Errorf("Camoufox 压缩包包含无效路径 %q", name)
+	}
+	return target, relative == ".", nil
+}
+
+// safeSymlinkTarget 校验符号链接为相对路径且解析后不越出 destination
+func safeSymlinkTarget(destination string, linkPath string, linkName string) bool {
+	if linkName == "" || strings.HasPrefix(linkName, "/") || strings.HasPrefix(linkName, "\\") {
+		return false
+	}
+	local := filepath.FromSlash(linkName)
+	if filepath.IsAbs(local) || filepath.VolumeName(local) != "" {
+		return false
+	}
+	resolved := filepath.Join(filepath.Dir(linkPath), local)
+	relative, err := filepath.Rel(destination, resolved)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func extractCamoufoxFile(ctx context.Context, source io.Reader, name string, target string, mode os.FileMode, buffer []byte) error {
+	targetFile, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.CopyBuffer(targetFile, contextReader{ctx: ctx, reader: source}, buffer)
+	closeErr := targetFile.Close()
+	if copyErr != nil || closeErr != nil {
+		return fmt.Errorf("解压 Camoufox %s: %w", name, firstError(copyErr, closeErr))
+	}
+	return nil
+}
+
+// contextReader 在每次 Read 前检查 ctx 取消
 type contextReader struct {
 	ctx    context.Context
 	reader io.Reader
 }
 
-// Read 在每个数据块前检查装配取消
 func (reader contextReader) Read(buffer []byte) (int, error) {
 	if err := reader.ctx.Err(); err != nil {
 		return 0, err

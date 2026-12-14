@@ -34,9 +34,8 @@ type generationResult struct {
 	stopSequence  string
 	providerModel string
 	finished      bool
-	// safetyRatings 是候选的安全评级
 	safetyRatings []aistudio.SafetyRating
-	// responseID、turnToken、debugInfo 与 detailedFinishReason 是上游最后给出的 responseId、轮次令牌、调试信息与细分结束原因
+	// responseID、turnToken、debugInfo 取上游最新上报值，detailedFinishReason 取终止帧的细分结束原因
 	responseID           string
 	turnToken            string
 	debugInfo            json.RawMessage
@@ -97,7 +96,7 @@ func (result *generationResult) apply(event aistudio.Event) error {
 			return fmt.Errorf("upstream media is missing MIME or content")
 		}
 		if event.InlineData != nil {
-			if event.InlineData.MIME == "" || len(event.InlineData.Data) == 0 {
+			if event.InlineData.MIME == "" || event.InlineData.Empty() {
 				return fmt.Errorf("upstream media is missing MIME or content")
 			}
 			if result.streamed {
@@ -108,7 +107,9 @@ func (result *generationResult) apply(event aistudio.Event) error {
 				return nil
 			}
 			media := *event.InlineData
-			media.Data = append([]byte(nil), media.Data...)
+			if len(media.Data) > 0 {
+				media.Data = media.Data[:len(media.Data):len(media.Data)]
+			}
 			event.InlineData = &media
 			result.media = append(result.media, media)
 		}
@@ -138,29 +139,43 @@ func mergeURLContext(previous, next []aistudio.URLMetadata) []aistudio.URLMetada
 	return merged
 }
 
-// awaitStreamStart 在写出流式响应头前等待首个事件，返回重放该事件的事件流与首个事件所在上游帧的用量；首个事件为错误时返回该错误，心跳间隔内没有事件时直接返回原事件流
-func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event) (<-chan aistudio.Event, *aistudio.Usage, error) {
+// eventStream 是上游事件流：hasFirst 为真时先交付 awaitStreamStart 已读出的 first，再交付 ch 中的事件
+type eventStream struct {
+	first    aistudio.Event
+	hasFirst bool
+	ch       <-chan aistudio.Event
+}
+
+// awaitStreamStart 在写出流式响应头前等待首个事件，返回事件流与首事件所在上游帧的用量
+// 首个事件为错误时直接返回该错误；超过心跳间隔仍无事件时返回不含预读事件的事件流以便先发心跳
+func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event) (eventStream, *aistudio.Usage, error) {
 	timer := time.NewTimer(streamHeartbeatInterval)
 	defer timer.Stop()
-	var first aistudio.Event
 	select {
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return eventStream{}, nil, ctx.Err()
 	case <-timer.C:
-		return events, nil, nil
+		return eventStream{ch: events}, nil, nil
 	case event, ok := <-events:
 		if !ok {
-			return nil, nil, errIncompleteStream
+			return eventStream{}, nil, errIncompleteStream
 		}
 		if event.Kind == aistudio.EventError {
-			return nil, nil, event.Err
+			return eventStream{}, nil, event.Err
 		}
-		first = event
+		return eventStream{first: event, hasFirst: true, ch: events}, event.FrameUsage, nil
+	}
+}
+
+// channel 返回依次交付首个事件与其后事件的通道，没有预读事件时直接返回上游通道
+func (stream eventStream) channel(ctx context.Context) <-chan aistudio.Event {
+	if !stream.hasFirst {
+		return stream.ch
 	}
 	replay := make(chan aistudio.Event)
 	go func() {
 		defer close(replay)
-		for event, ok := first, true; ok; event, ok = <-events {
+		for event, ok := stream.first, true; ok; event, ok = <-stream.ch {
 			select {
 			case replay <- event:
 			case <-ctx.Done():
@@ -168,43 +183,53 @@ func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event) (<-chan
 			}
 		}
 	}()
-	return replay, first.FrameUsage, nil
+	return replay
 }
 
-// consumeEvents 收集全部事件，不逐个转发
 func consumeEvents(ctx context.Context, events <-chan aistudio.Event) (generationResult, error) {
 	return consumeStreamEvents(ctx, events, nil)
 }
 
-// consumeStreamEvents 收集事件并逐个交给 emit
 func consumeStreamEvents(ctx context.Context, events <-chan aistudio.Event, emit func(aistudio.Event) error) (generationResult, error) {
-	return collectStreamEvents(ctx, events, emit, false)
+	return collectStreamEvents(ctx, eventStream{ch: events}, emit, false)
 }
 
 // collectStreamEvents 收集事件并逐个交给 emit，streamed 为真时 emit 写出的正文、思考与内联媒体不留在结果中
-func collectStreamEvents(ctx context.Context, events <-chan aistudio.Event, emit func(aistudio.Event) error, streamed bool) (result generationResult, resultErr error) {
+func collectStreamEvents(ctx context.Context, stream eventStream, emit func(aistudio.Event) error, streamed bool) (result generationResult, resultErr error) {
 	result.streamed = streamed
 	defer func() {
 		SetAccessLogError(ctx, resultErr)
 	}()
+	handle := func(event aistudio.Event) error {
+		if err := result.apply(event); err != nil {
+			return err
+		}
+		if emit != nil {
+			return emit(event)
+		}
+		return nil
+	}
+	if stream.hasFirst {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if err := handle(stream.first); err != nil {
+			return result, err
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return result, ctx.Err()
-		case event, ok := <-events:
+		case event, ok := <-stream.ch:
 			if !ok {
 				if !result.finished {
 					return result, errIncompleteStream
 				}
 				return result, nil
 			}
-			if err := result.apply(event); err != nil {
+			if err := handle(event); err != nil {
 				return result, err
-			}
-			if emit != nil {
-				if err := emit(event); err != nil {
-					return result, err
-				}
 			}
 		}
 	}
@@ -231,7 +256,7 @@ func providerFinishReason(reason string) string {
 	return ""
 }
 
-// addSystemReminder 把对话中途的系统消息以 system-reminder 追加到上一个 user 轮，上一轮不是 user 时返回待并入下一个 user 轮的 reminder
+// addSystemReminder 把对话中途的系统消息包成 system-reminder 追加到上一个 user 轮，否则暂存至 pending
 func addSystemReminder(contents []aistudio.Content, pending []aistudio.Part, text string) []aistudio.Part {
 	return addSystemReminderParts(contents, pending, []aistudio.Part{{Text: "<system-reminder>\n" + text + "\n</system-reminder>"}})
 }
@@ -248,17 +273,24 @@ func addSystemReminderParts(contents []aistudio.Content, pending []aistudio.Part
 	return append(pending, parts...)
 }
 
-// appendWithReminders 追加一条消息，待并入的 reminder 排在下一个 user 消息的函数结果之后
+// appendWithReminders 追加一条消息并安放待并入的 reminder
+// 遇到 user 轮时插在函数结果之后；遇到 assistant 轮时先作为独立 user 轮落位以保持对话相对位置
 func appendWithReminders(contents []aistudio.Content, content aistudio.Content, reminders []aistudio.Part) ([]aistudio.Content, []aistudio.Part) {
-	if content.Role == aistudio.RoleUser && len(reminders) > 0 {
-		results := 0
-		for index, part := range content.Parts {
-			if part.FunctionResult != nil {
-				results = index + 1
+	if len(reminders) > 0 {
+		switch content.Role {
+		case aistudio.RoleUser:
+			results := 0
+			for index, part := range content.Parts {
+				if part.FunctionResult != nil {
+					results = index + 1
+				}
 			}
+			content.Parts = slices.Concat(content.Parts[:results], reminders, content.Parts[results:])
+			reminders = nil
+		case aistudio.RoleAssistant:
+			contents = append(contents, aistudio.Content{Role: aistudio.RoleUser, Parts: reminders})
+			reminders = nil
 		}
-		content.Parts = slices.Concat(content.Parts[:results], reminders, content.Parts[results:])
-		reminders = nil
 	}
 	return append(contents, content), reminders
 }
@@ -285,7 +317,8 @@ var functionResultMediaTypes = map[string]bool{
 // functionResultMediaPayloads 是媒体块中承载内容的字段，单个对象带其中之一时才按媒体块处理
 var functionResultMediaPayloads = []string{"image_url", "file_id", "file_data", "file_url", "input_audio", "video_url", "source", "data", "uri"}
 
-// functionResultParts 把工具结果转成函数结果内容与紧随其后的媒体 part，文本块以换行相连作为结果文本，类型与内容字段都是媒体块的单个对象按只含它的块数组处理，isError 时结果写在 error 键下
+// functionResultParts 将工具结果拆分为函数结果 JSON 与紧随其后的媒体 part，isError 为真时写入 error 键否则写入 result 键
+// 块数组中的文本块以换行拼接；单个 JSON 对象仅在 type 与负载字段均命中媒体块规则时按单元素块数组解析，非错误普通对象原样透传
 func functionResultParts(raw json.RawMessage, isError bool, parse func(json.RawMessage) ([]aistudio.Part, error)) (json.RawMessage, []aistudio.Part, error) {
 	key := "result"
 	if isError {

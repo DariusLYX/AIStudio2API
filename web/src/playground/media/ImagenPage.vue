@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import UiSelect from '@/playground/ui/UiSelect.vue'
 import UiSlider from '@/playground/ui/UiSlider.vue'
@@ -13,7 +14,7 @@ import MediaLayout from './MediaLayout.vue'
 import MediaPromptBox from './MediaPromptBox.vue'
 import PaidUsageZeroState, { type Suggestion } from './PaidUsageZeroState.vue'
 import { imagenCode, imagenCodeOptions, useImagen, type ImagenLanguage } from './imagen'
-import { useRunningClock } from '../clock'
+import { useRunningClock } from '@/elapsed'
 import { useMediaQuery } from '../media-query'
 import { failureText } from '../request'
 
@@ -28,13 +29,9 @@ const handset = useMediaQuery('(max-width: 768px)')
 
 // short 与官网示例卡片一致截取提示词开头，引号按界面语言
 function short(prompt: string): string {
-  return t('pg.quotedText').replace(
-    '{text}',
-    prompt.length > 100 ? `${prompt.slice(0, 100)}...` : prompt,
-  )
+  return t('pg.quotedText').replace('{text}', truncateCodePoints(prompt, 100, '...'))
 }
 
-// suggestions 是当前界面语言的官网 Imagen 页空态四个示例
 const suggestions = computed<Suggestion[]>(() =>
   [
     {
@@ -58,16 +55,13 @@ const suggestions = computed<Suggestion[]>(() =>
 
 const canRun = computed(() => currentModel.value !== undefined && state.draft.trim() !== '')
 
-// now 在生成期间每 100 ms 刷新，用于显示已用时间
 const now = useRunningClock(() => state.running)
 
-// elapsed 返回模型轮次的耗时文字
 function elapsed(index: number, duration: number | undefined): string {
   const running = state.running && index === state.turns.length - 1
   return `${((running ? now.value - state.started : (duration ?? 0)) / 1000).toFixed(1)}s`
 }
 
-// save 下载一张生成的图片
 function save(source: string, index: number): void {
   const link = document.createElement('a')
   link.href = source
@@ -75,19 +69,16 @@ function save(source: string, index: number): void {
   link.click()
 }
 
-// code 按语言生成当前提示词与设置的示例代码
 function code(language: ImagenLanguage): string {
   return imagenCode(language, window.location.origin)
 }
 
-// generate 运行一次生成，失败时与官网一样以提示条显示上游说明
 function generate(): void {
   imagen.run().catch((error: unknown) => {
     store.showNotice(failureText(error, t('pg.imageUnreachable'), t('pg.imageFailed')), 'error')
   })
 }
 
-// runSuggestion 与官网一样点选示例后填入提示词并立即运行
 function runSuggestion(item: Suggestion): void {
   state.draft = item.prompt
   generate()

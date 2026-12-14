@@ -11,7 +11,6 @@ import { renderMermaid } from './mermaid'
 const props = defineProps<{ code: string }>()
 const { t } = useI18n()
 const { theme } = useTheme()
-// diagram 是渲染完成的图的 data URL，渲染失败或未完成时为空
 const diagram = ref('')
 const showCode = ref(false)
 const expanded = ref(true)
@@ -30,7 +29,6 @@ const darkColors = {
   border: '#424242',
 }
 
-// render 在 Worker 中用 beautiful-mermaid 把源码渲染为与官网相同的 SVG 图片
 async function render(): Promise<void> {
   const current = ++version
   const svg = await renderMermaid({
@@ -60,9 +58,6 @@ const fullscreenLabel = computed(() =>
   fullscreen.value ? t('pg.exitFullscreen') : t('pg.diagramFullscreen'),
 )
 
-// copy 把图的源码复制到剪贴板
-
-// onKeydown 全屏时按 Esc 退出
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') fullscreen.value = false
 }
@@ -95,7 +90,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-toggle-code-button"
             :aria-label="toggleLabel"
             @click="showCode = !showCode"
           >
@@ -106,7 +100,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-copy-button"
             :aria-label="t('pg.copyCode')"
             @click="copyToClipboard(code)"
           >
@@ -117,7 +110,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="fullscreen-button ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-fullscreen-button"
             :aria-label="fullscreenLabel"
             @click="fullscreen = !fullscreen"
           >
@@ -129,7 +121,6 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
             type="button"
             ms-button
             class="ms-button-borderless ms-button-icon"
-            data-test-id="mermaid-expand-button"
             :aria-label="expandLabel"
             :aria-expanded="expanded"
             @click="expanded = !expanded"
@@ -168,6 +159,7 @@ onScopeDispose(() => document.removeEventListener('keydown', onKeydown))
   position: fixed;
   z-index: 1000;
   inset: 2.5vh 2.5vw;
+  top: calc(var(--desktop-titlebar, 0px) + 2.5vh);
   display: flex;
   flex-direction: column;
   border-radius: 20px;

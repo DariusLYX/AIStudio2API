@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -34,9 +35,14 @@ type RPCRequest struct {
 	RequestID string
 	Header    http.Header
 	Body      []byte
-	// ProofAt 是受保护请求编码 Body 时给出的 WAA proof 字段占位 null 的起始字节
+	BodyParts [][]byte
+	// ProofAt 是 Body 中 WAA proof 占位 null 的起始字节偏移
+	// BodyParts 非空时改为由 ProofPart 指定占位段下标（未分段时为 -1）
 	ProofAt   int
+	ProofPart int
 	Streaming bool
+	// Meta 保存编码阶段提取的 GenerateContent 轻量元数据，供运行时直接读取
+	Meta *GenerateBodyMeta
 }
 
 // RPCResponse 描述认证传输层返回的响应头和实时正文，Proof 为受保护请求写入的 WAA proof
@@ -45,6 +51,44 @@ type RPCResponse struct {
 	Header     http.Header
 	Body       io.ReadCloser
 	Proof      string
+	finishCall func(error)
+}
+
+// finish 以本次读取或解码结果结算上游调用终态，幂等
+func (r *RPCResponse) finish(err error) {
+	if r != nil && r.finishCall != nil {
+		r.finishCall(err)
+	}
+}
+
+// countedUpstreamMethod 判断 RPC 方法属于消耗生成额度的上游模型调用
+func countedUpstreamMethod(method string) bool {
+	switch method {
+	case "GenerateContent", "GenerateImage", "CreateDecision",
+		buildProxyStreamedMethod, buildProxyUnaryMethod,
+		"CreateInteractionStream", "CreateInteraction",
+		assistantStreamMethod, assistantOfflineMethod:
+		return true
+	default:
+		return false
+	}
+}
+
+// settleUpstreamCall 把一次实际发往上游调用的终态与是否 429 写入结算函数
+func settleUpstreamCall(settle func(state string, rateLimited bool), err error) {
+	if settle == nil {
+		return
+	}
+	if err == nil || errors.Is(err, errStopSequenceMatched) {
+		settle("completed", false)
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		settle("cancelled", false)
+		return
+	}
+	var rpcErr *RPCError
+	settle("failed", errors.As(err, &rpcErr) && rpcErr.StatusCode == http.StatusTooManyRequests)
 }
 
 // RPCTransport 负责认证、账户租约、Cookie 写回和真实网络发送
@@ -76,7 +120,10 @@ type ClientOptions struct {
 	Static          StaticFetcher
 }
 
-// Client 实现 AI Studio 私有协议核心
+// Client 实现 AI Studio 私有协议核心，可跨 goroutine 并发使用
+// 锁归属（各锁彼此独立、不嵌套）：
+// - catalogMu：catalogs；tierMu：tiers；termsMu：termsAccepted、disclaimers
+// - frontendMu：frontend；driveCacheMu：Drive 缓存与在途去重表；inlineUploadMu：inlineUploads
 type Client struct {
 	transport       RPCTransport
 	protected       ProtectedTransport
@@ -99,11 +146,11 @@ type Client struct {
 	driveCacheMu      sync.Mutex
 	driveTokens       map[string]cachedDriveValue
 	appFolders        map[string]cachedDriveValue
-	driveTokenFlights map[string]*driveStringFlight
-	appFolderFlights  map[string]*driveStringFlight
+	driveTokenFlights map[string]*cancellableFlight[string]
+	appFolderFlights  map[string]*cancellableFlight[string]
 	// inlineUploadMu 保护同账户同新附件的在途上传去重表
 	inlineUploadMu sync.Mutex
-	inlineUploads  map[inlineUploadFlightKey]*inlineUploadFlight
+	inlineUploads  map[inlineUploadFlightKey]*cancellableFlight[FileRef]
 }
 
 // cachedDriveValue 保存按账户与认证代次缓存的 Drive 令牌或应用文件夹 ID
@@ -114,13 +161,13 @@ type cachedDriveValue struct {
 	at      time.Time
 }
 
-// driveStringFlight 合并同账户并发的 Drive 令牌或应用文件夹查询，所有等待方取消后立即中止底层调用
-// waiters 由 Client.driveCacheMu 保护
-type driveStringFlight struct {
+// cancellableFlight 合并同键并发请求，所有等待方取消后立即中止底层调用
+// waiters 由所在表的互斥锁保护，Drive 令牌与应用文件夹表为 Client.driveCacheMu，内联附件表为 Client.inlineUploadMu
+type cancellableFlight[V any] struct {
 	waiters int
 	cancel  context.CancelFunc
 	done    chan struct{}
-	value   string
+	value   V
 	err     error
 }
 
@@ -130,17 +177,7 @@ type inlineUploadFlightKey struct {
 	key       inlineMediaKey
 }
 
-// inlineUploadFlight 合并同账户同新附件的并发上传，所有等待方取消后才中止底层上传
-// waiters 由 Client.inlineUploadMu 保护
-type inlineUploadFlight struct {
-	waiters int
-	cancel  context.CancelFunc
-	done    chan struct{}
-	file    FileRef
-	err     error
-}
-
-// NewClient 创建协议客户端
+// NewClient 初始化协议客户端并分配按账户隔离的目录、权益、Drive 与上传去重缓存
 func NewClient(options ClientOptions) *Client {
 	return &Client{
 		transport:       options.Transport,
@@ -157,7 +194,7 @@ func NewClient(options ClientOptions) *Client {
 		frontend:        make(map[string]frontendModels),
 		driveTokens:     make(map[string]cachedDriveValue),
 		appFolders:      make(map[string]cachedDriveValue),
-		inlineUploads:   make(map[inlineUploadFlightKey]*inlineUploadFlight),
+		inlineUploads:   make(map[inlineUploadFlightKey]*cancellableFlight[FileRef]),
 	}
 }
 
@@ -197,15 +234,18 @@ func (e *RPCError) ContextOverflow() bool {
 	return e.StatusCode == http.StatusBadRequest && strings.Contains(e.Message, "input token count exceeds the maximum number of tokens allowed")
 }
 
-// accessDenial 返回官网对该 403、协议错误码 7 的消息跳转的拒绝原因，其他错误返回 nil
+// accessDenial 将上游拒绝错误映射为官网对应的 AccessDenial，未匹配时返回 nil
+// 识别 403/code 7 的账号拒绝消息，以及 400/code 9 的出口地区不支持错误
 func (e *RPCError) accessDenial() *camoufoxnative.AccessDenial {
+	if e.StatusCode == http.StatusBadRequest && e.Code == 9 && e.Message == "User location is not supported for the API use." {
+		return &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrRegionNotSupported, URL: camoufoxnative.AvailableRegionsURL}
+	}
 	if e.StatusCode != http.StatusForbidden || e.Code != 7 {
 		return nil
 	}
 	return camoufoxnative.DenialForMessage(e.Message)
 }
 
-// Error 返回结构化上游错误
 func (e *RPCError) Error() string {
 	if denial := e.accessDenial(); denial != nil {
 		return fmt.Sprintf("AI Studio %s 返回 HTTP %d、协议错误码 %d: %s（%v）", e.Method, e.StatusCode, e.Code, e.Message, denial)
@@ -236,8 +276,11 @@ func (e *RPCError) Unwrap() error {
 	return nil
 }
 
-// HTTPStatus 返回上游 HTTP 状态
+// HTTPStatus 返回上游 HTTP 状态，上游以 400 报告出口地区不受支持时与页面载入阶段的地区拒绝同为 403
 func (e *RPCError) HTTPStatus() int {
+	if e.StatusCode == http.StatusBadRequest && e.accessDenial() != nil {
+		return http.StatusForbidden
+	}
 	return e.StatusCode
 }
 
@@ -253,7 +296,7 @@ func (c *Client) do(ctx context.Context, method string, accountID string, reques
 	return c.send(ctx, newRPCRequest(method, accountID, requestID, body, streaming))
 }
 
-// send 发送 RPC 请求并校验响应状态与媒体类型
+// send 附加账户权益头后经普通传输发送 RPC，并校验响应状态与 Content-Type
 func (c *Client) send(ctx context.Context, rpc RPCRequest) (*RPCResponse, error) {
 	c.applyBenefitTier(rpc.Method, rpc.AccountID, rpc.Header)
 	response, err := c.transport.Do(ctx, rpc)
@@ -264,13 +307,16 @@ func (c *Client) send(ctx context.Context, rpc RPCRequest) (*RPCResponse, error)
 }
 
 func (c *Client) doProtected(ctx context.Context, request GenerateRequest, body []byte, proofAt int) (*RPCResponse, error) {
+	return c.doProtectedParts(ctx, request, body, proofAt, nil, -1, nil)
+}
+
+func (c *Client) doProtectedParts(ctx context.Context, request GenerateRequest, body []byte, proofAt int, parts [][]byte, proofPart int, meta *GenerateBodyMeta) (*RPCResponse, error) {
 	rpc := newRPCRequest("GenerateContent", request.AccountID, request.ID, body, true)
 	rpc.ProofAt = proofAt
+	rpc.BodyParts = parts
+	rpc.ProofPart = proofPart
+	rpc.Meta = meta
 	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
-	if request.ImageRoute {
-		// 图像请求使用独立于文本预热页的扩展头默认值
-		rpc.Header["X-Goog-Ext-519733851-Bin"] = nil
-	}
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err != nil {
 		return nil, fmt.Errorf("发送 AI Studio GenerateContent: %w", err)
@@ -297,12 +343,10 @@ type ResponseReadError struct {
 	Err error
 }
 
-// Error 返回错误文本
 func (e *ResponseReadError) Error() string {
 	return e.Err.Error()
 }
 
-// Unwrap 返回底层读取错误
 func (e *ResponseReadError) Unwrap() error {
 	return e.Err
 }
@@ -328,13 +372,16 @@ func validateRPCResponse(method string, response *RPCResponse) (*RPCResponse, er
 	contentType := response.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.EqualFold(mediaType, JSONProtobufContentType) {
+		err = fmt.Errorf("AI Studio %s 返回未识别的 Content-Type %q", method, contentType)
+		response.finish(err)
 		response.Body.Close()
-		return nil, fmt.Errorf("AI Studio %s 返回未识别的 Content-Type %q", method, contentType)
+		return nil, err
 	}
 	return response, nil
 }
 
-// DecodeRPCError 解析独立状态和流式封装中的上游错误
+// DecodeRPCError 解析独立状态 [code, msg, details] 与流式封装 [null, [...]] 中的上游错误
+// 优先取 RetryInfo 重试时长，缺失时解析消息中的 retry in；见 docs/protocol.md「Finish 与错误」
 func DecodeRPCError(method string, statusCode int, raw []byte) *RPCError {
 	rpcError := &RPCError{
 		Method:     method,
@@ -380,6 +427,7 @@ func messageRetryDelay(message string) time.Duration {
 	return delay
 }
 
+// decodeRPCErrorMetadata 从状态 details 数组解析 RetryInfo 重试时长与 ErrorInfo 元数据键值对
 func decodeRPCErrorMetadata(rpcError *RPCError, raw json.RawMessage) {
 	var details [][]json.RawMessage
 	if err := json.Unmarshal(raw, &details); err != nil {

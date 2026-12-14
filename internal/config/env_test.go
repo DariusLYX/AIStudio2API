@@ -182,17 +182,68 @@ func TestParseAccountOrderRules(t *testing.T) {
 			t.Fatalf("expected error for %q", bad)
 		}
 	}
-	// 允许 = 两侧空白与右侧空格分隔
 	spaced, err := ParseAccountOrderRules("key = sk-ok : 3 4 1 2")
 	if err != nil || len(spaced) != 1 || spaced[0].Kind != OrderRuleAPIKey || spaced[0].Target != "sk-ok" || !slices.Equal(spaced[0].Accounts, []string{"3", "4", "1", "2"}) {
 		t.Fatalf("spaced=%+v err=%v", spaced, err)
 	}
-	// 校验失败时（含漏写 key= 裸串）不得在 Invalid 记录原值或错误原因中泄露任何原始凭据文本
 	for _, rawRule := range []string{"key=sk-top-secret:", "sk-bare-secret"} {
 		cfg, err := Load(writeTestEnv(t, "ACCOUNT_ORDER_RULES="+rawRule+"\n"))
 		if err != nil || cfg.AccountOrderRules != "" || len(cfg.Invalid) != 1 || cfg.Invalid[0].Key != "ACCOUNT_ORDER_RULES" ||
 			cfg.Invalid[0].Value != "" || strings.Contains(cfg.Invalid[0].Reason, "secret") {
 			t.Fatalf("secret leak check failed for %q: cfg=%+v invalid=%+v err=%v", rawRule, cfg.AccountOrderRules, cfg.Invalid, err)
 		}
+	}
+}
+
+// TestCamoufoxAdvancedConfigLoadSaveAndInvalid 核对 Camoufox 有头模式与浏览器实例方式的默认省略、保存、规范化与无效值回退
+func TestCamoufoxAdvancedConfigLoadSaveAndInvalid(t *testing.T) {
+	path := writeTestEnv(t, "")
+	cfg := Default()
+	if cfg.CamoufoxHeaded || cfg.CamoufoxBrowserMode != CamoufoxBrowserModeIsolated {
+		t.Fatalf("default = %+v", cfg)
+	}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestEnv(t, path); got != "" {
+		t.Fatalf("default save wrote %q", got)
+	}
+
+	cfg.WAABackend = WAABackendCamoufox
+	cfg.CamoufoxHeaded = true
+	cfg.CamoufoxBrowserMode = CamoufoxBrowserModeShared
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got := readTestEnv(t, path)
+	if !strings.Contains(got, "CAMOUFOX_HEADED=true\n") || !strings.Contains(got, "CAMOUFOX_BROWSER_MODE=shared\n") {
+		t.Fatalf(".env = %q", got)
+	}
+	loaded, err := Load(path)
+	if err != nil || !loaded.CamoufoxHeaded || loaded.CamoufoxBrowserMode != CamoufoxBrowserModeShared {
+		t.Fatalf("loaded = %+v err = %v", loaded, err)
+	}
+
+	upperPath := writeTestEnv(t, "CAMOUFOX_HEADED= TRUE \nCAMOUFOX_BROWSER_MODE= Shared \n")
+	upperCfg, err := Load(upperPath)
+	if err != nil || !upperCfg.CamoufoxHeaded || upperCfg.CamoufoxBrowserMode != CamoufoxBrowserModeShared || len(upperCfg.Invalid) != 0 {
+		t.Fatalf("upperCfg = %+v err = %v", upperCfg, err)
+	}
+
+	badPath := writeTestEnv(t, "CAMOUFOX_HEADED=maybe\nCAMOUFOX_BROWSER_MODE=pool\n")
+	badCfg, err := Load(badPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badCfg.CamoufoxHeaded || badCfg.CamoufoxBrowserMode != CamoufoxBrowserModeIsolated {
+		t.Fatalf("badCfg = %+v", badCfg)
+	}
+	var invalidKeys []string
+	for _, item := range badCfg.Invalid {
+		invalidKeys = append(invalidKeys, item.Key+"="+item.Value)
+	}
+	slices.Sort(invalidKeys)
+	if !slices.Equal(invalidKeys, []string{"CAMOUFOX_BROWSER_MODE=pool", "CAMOUFOX_HEADED=maybe"}) {
+		t.Fatalf("invalid = %v", invalidKeys)
 	}
 }

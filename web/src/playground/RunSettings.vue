@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n, type TranslationKey } from '@/i18n'
 import DisclosureChevron from '@/components/DisclosureChevron.vue'
@@ -10,12 +10,13 @@ import UiSlider from '@/playground/ui/UiSlider.vue'
 import UiSwitch from '@/playground/ui/UiSwitch.vue'
 import EnvironmentSettings from './EnvironmentSettings.vue'
 import GetCodeDialog from './GetCodeDialog.vue'
-import JsonEditorDialog from './JsonEditorDialog.vue'
 import ModelCard from './ModelCard.vue'
 import RunSettingsFrame from './RunSettingsFrame.vue'
 import SafetyDialog from './SafetyDialog.vue'
 import SystemInstructions from './SystemInstructions.vue'
 import ThinkingBudgetSetting from './ThinkingBudgetSetting.vue'
+
+const JsonEditorDialog = defineAsyncComponent(() => import('./JsonEditorDialog.vue'))
 import {
   Capability,
   hasCode,
@@ -40,7 +41,6 @@ const router = useRouter()
 const playground = usePlayground()
 const { session, currentModel } = playground
 const { panes, comparing, syncInstructions, setSync } = useCompare()
-// paneIndex 是本运行设置所属窗格的序号
 const paneIndex = computed(() => panes.findIndex((pane) => pane.session === session))
 const { tools, setTool } = useTools()
 
@@ -86,14 +86,12 @@ const researchSettings = computed(() =>
     ] as const
   ).filter((item) => can(item.code)),
 )
-// samplingPresets 是一次设定温度、Top P 与 Top K 的采样组合
 const samplingPresets = [
   { value: 'code', label: 'pg.samplingCode', temperature: 0.1, topP: 0.1, topK: 4 },
   { value: 'balanced', label: 'pg.samplingBalanced', temperature: 1, topP: 0.95, topK: 64 },
   { value: 'creative', label: 'pg.samplingCreative', temperature: 1.1, topP: 0.95, topK: 64 },
 ] as const
 
-// applySamplingPreset 设置采样组合，温度不超过模型上限，自定义保留当前值
 function applySamplingPreset(value: string): void {
   const preset = samplingPresets.find((item) => item.value === value)
   if (preset) {
@@ -117,16 +115,13 @@ watch(
   },
   { flush: 'sync' },
 )
-// supports 判断所选协议能否表达某项设置
 const supports = (setting: ProtocolSetting) => protocolSupports(settings.value.protocol, setting)
-// protocolTip 是所选协议不支持某项设置时的说明
 const protocolTip = computed(() =>
   t('pg.protocolUnsupported').replace(
     '{protocol}',
     protocolOptions.find((item) => item.value === settings.value.protocol)?.label ?? '',
   ),
 )
-// settingTip 返回设置项的说明，所选协议不支持时说明原因
 const settingTip = (setting: ProtocolSetting, tip: string) =>
   supports(setting) ? tip : protocolTip.value
 const mediaResolutions: { value: MediaResolution; label: string }[] = [
@@ -135,9 +130,7 @@ const mediaResolutions: { value: MediaResolution; label: string }[] = [
   { value: 'MEDIA_RESOLUTION_MEDIUM', label: 'pg.medium' },
   { value: 'MEDIA_RESOLUTION_HIGH', label: 'pg.high' },
 ]
-// imageModel 表示所选模型输出图片
 const imageModel = computed(() => can(Capability.ImageRoute))
-// videoOptions 是 Omni 模型目录中的视频输出选项，没有视频任务的模型为 undefined
 const videoOptions = computed(() => {
   const options = model.value?.capability_options
   if (!options?.video_tasks) return undefined
@@ -157,7 +150,6 @@ const videoOptions = computed(() => {
     duration: { min, max, step, initial },
   }
 })
-// videoTaskLabels 是视频任务在官网下拉框中的名称
 const videoTaskLabels: Record<string, TranslationKey> = {
   text_to_video: 'pg.videoTaskText',
   image_to_video: 'pg.videoTaskImage',
@@ -179,14 +171,12 @@ function setVideoDuration(value: number): void {
   const seconds = Math.min(max, Math.max(min, Math.round(value)))
   settings.value.videoDuration = seconds === initial ? null : seconds
 }
-// imagesProtocol 表示以 OpenAI Images 协议发送，只显示该协议的图片参数
 const imagesProtocol = computed(() => settings.value.protocol === 'openai-images')
-// imageOutputs 是官网输出格式切换组的选项
 const imageOutputs: { value: ImageOutput; label: string; icon: IconName }[] = [
   { value: 'IMAGE_TEXT', label: 'pg.imagesAndText', icon: 'imagesAndText' },
   { value: 'IMAGE', label: 'pg.imagesOnly', icon: 'modeImage' },
 ]
-// aspectRatioOrder 是官网宽高比下拉的顺序
+// aspectRatioOrder 是官网宽高比下拉列表的固定排序
 const aspectRatioOrder = [
   '1:1',
   '9:16',
@@ -203,7 +193,6 @@ const aspectRatioOrder = [
   '8:1',
   '1:8',
 ]
-// aspectRatios 是模型支持的宽高比，按官网顺序排列
 const aspectRatios = computed(() => {
   const ratios = model.value?.capability_options?.image_aspect_ratios ?? []
   const rank = (ratio: string) => {
@@ -212,7 +201,6 @@ const aspectRatios = computed(() => {
   }
   return [...ratios].sort((first, second) => rank(first) - rank(second))
 })
-// imageSizes 是模型支持的分辨率，按像素从小到大排列
 const imageSizes = computed(() =>
   [...(model.value?.capability_options?.image_output_resolutions ?? [])].sort(
     (first, second) =>
@@ -220,9 +208,7 @@ const imageSizes = computed(() =>
       Number.parseFloat(second) * (second.endsWith('K') ? 1024 : 1),
   ),
 )
-// openAISizes 是 OpenAI Images 协议常用的图片尺寸
 const openAISizes = ['auto', '1024x1024', '1536x1024', '1024x1536', '1792x1024', '1024x1792']
-// imageQualities 是 OpenAI Images 协议的质量选项
 const imageQualities: { value: ImageQuality; label: string }[] = [
   { value: 'auto', label: 'playground.auto' },
   { value: 'low', label: 'pg.low' },
@@ -230,13 +216,13 @@ const imageQualities: { value: ImageQuality; label: string }[] = [
   { value: 'high', label: 'pg.high' },
 ]
 
-// systemSubtitle 是系统指令卡片的副标题，模型不支持系统指令时与官网一样写明不支持
 const systemSubtitle = computed(() =>
-  can(Capability.SystemInstruction)
-    ? settings.value.systemInstruction.trim().split('\n')[0] || t('pg.systemHint')
-    : t('pg.systemNotSupported'),
+  !model.value
+    ? ''
+    : can(Capability.SystemInstruction)
+      ? settings.value.systemInstruction.trim().split('\n')[0] || t('pg.systemHint')
+      : t('pg.systemNotSupported'),
 )
-// temperatureTooltip 是温度滑块的说明
 const temperatureTooltip = computed(() => {
   if (can(Capability.FixedTemperature)) return t('pg.temperatureFixed')
   return /gemini-3/.test(model.value?.id ?? '')
@@ -244,7 +230,6 @@ const temperatureTooltip = computed(() => {
     : t('pg.temperatureTip')
 })
 
-// numberInput 把数值输入框内容换成设置值，空值时为 null
 function numberInput(event: Event): number | null {
   const value = (event.target as HTMLInputElement).value
   return value === '' ? null : Number(value)
@@ -284,7 +269,6 @@ function setTopK(event: Event): void {
   input.value = String(settings.value.topK ?? '')
 }
 
-// addStop 把输入的停止序列加入列表
 function addStop(): void {
   const value = stopDraft.value
   if (value !== '' && !settings.value.stopSequences.includes(value))
@@ -346,7 +330,9 @@ watch(schemaOpen, (open) => {
       />
       <div class="system-instructions-panel">
         <button
-          v-tooltip.left="can(Capability.SystemInstruction) ? '' : t('pg.systemUnsupported')"
+          v-tooltip.left="
+            model && !can(Capability.SystemInstruction) ? t('pg.systemUnsupported') : ''
+          "
           type="button"
           class="settings-card system-instructions-card"
           :class="{ 'disabled-interactive': !can(Capability.SystemInstruction) }"
@@ -354,7 +340,7 @@ watch(schemaOpen, (open) => {
           @click="can(Capability.SystemInstruction) && (systemOpen = true)"
         >
           <span class="title">{{ t('pg.systemInstructions') }}</span>
-          <span class="subtitle">{{ systemSubtitle }}</span>
+          <span v-if="systemSubtitle" class="subtitle">{{ systemSubtitle }}</span>
         </button>
         <label
           v-if="comparing"
@@ -788,7 +774,7 @@ watch(schemaOpen, (open) => {
                 class="small stop-input"
                 :disabled="!supports('stopSequences')"
                 :placeholder="t('pg.addStopPlaceholder')"
-                @keydown.enter.prevent="addStop"
+                @keydown.enter.prevent="!$event.isComposing && addStop()"
               />
             </div>
             <div v-if="settings.stopSequences.length" class="chips">
@@ -826,7 +812,7 @@ watch(schemaOpen, (open) => {
               :value="settings.maxOutputTokens ?? outputLimit(model)"
               @input="onOutputLengthInput"
               @change="setOutputLength"
-              @keydown.enter.prevent="setOutputLength"
+              @keydown.enter.prevent="!$event.isComposing && setOutputLength($event)"
             />
             <p v-if="model?.capabilities?.output_continuation" class="setting-hint">
               {{ t('pg.outputContinuation') }}
@@ -954,11 +940,13 @@ watch(schemaOpen, (open) => {
   <SystemInstructions v-model:open="systemOpen" />
   <SafetyDialog v-model:open="safetyOpen" />
   <JsonEditorDialog
+    v-if="schemaOpen"
     v-model:open="schemaOpen"
     v-model:text="settings.responseSchema"
     kind="schema"
   />
   <JsonEditorDialog
+    v-if="functionsOpen"
     v-model:open="functionsOpen"
     v-model:text="settings.functionDeclarations"
     kind="functions"

@@ -16,7 +16,6 @@ watch(open, (value) => {
   descriptionDraft.value = props.description
 })
 
-// save 提交编辑后的标题与描述并关闭对话框
 function save(): void {
   emit('save', titleDraft.value.trim(), descriptionDraft.value.trim())
   open.value = false
@@ -36,7 +35,7 @@ function save(): void {
       v-model="titleDraft"
       ms-input
       maxlength="120"
-      @keydown.enter.prevent="save"
+      @keydown.enter.prevent="!$event.isComposing && save()"
     />
     <label class="save-dialog-label description-label" for="save-prompt-description">{{
       t('pg.promptDescription')

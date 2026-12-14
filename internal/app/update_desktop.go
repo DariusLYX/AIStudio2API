@@ -44,7 +44,6 @@ type releaseProvider struct {
 	release *githubRelease
 }
 
-// Name 返回更新来源名称
 func (p *releaseProvider) Name() string { return "github" }
 
 // Check 返回发行版本中当前平台的桌面版：Windows 为发行包中的可执行文件，macOS 为只含 AIStudio2API.app 的 zip
@@ -61,23 +60,34 @@ func (p *releaseProvider) Check(context.Context, updater.CheckRequest) (*updater
 	}, nil
 }
 
-// Download 下载并按发行版本记录的 SHA-256 校验发行包，Windows 写出其中的可执行文件，macOS 写出整个 zip
+// Download 获取当前平台桌面版更新并写入 dst
+// Windows 经 resolveUpdateStream 优先取差分或 .zst 整包（清单缺项时回落 zip）；macOS 下载整份 zip
 func (p *releaseProvider) Download(ctx context.Context, _ *updater.Release, dst io.Writer, onProgress func(written, total int64)) error {
 	name, binary := desktopPackage(p.release.TagName)
-	archive, err := p.updater.download(ctx, p.release, name)
+	var src io.ReadCloser
+	var total int64
+	var err error
+	if binary != "" {
+		src, total, err = p.updater.resolveUpdateStream(ctx, p.release, runtime.GOOS+"-"+runtime.GOARCH, p.updater.executable, name, binary)
+	} else {
+		var archive []byte
+		archive, err = p.updater.download(ctx, p.release, name)
+		if err == nil {
+			src = io.NopCloser(bytes.NewReader(archive))
+			total = int64(len(archive))
+		}
+	}
 	if err != nil {
 		return err
 	}
-	payload := archive
-	if binary != "" {
-		if payload, err = extractExecutable(archive, name, binary); err != nil {
-			return err
-		}
-	}
+	defer src.Close()
 	p.updater.setStage("install")
 	p.updater.requests.logStage("service", "INFO", api.LogStage{Name: "在线更新", Step: 2, Steps: 2}, "暂存新版本", "version", p.release.TagName)
-	written, err := io.Copy(dst, bytes.NewReader(payload))
-	onProgress(written, int64(len(payload)))
+	written, err := io.Copy(dst, src)
+	if total <= 0 {
+		total = written
+	}
+	onProgress(written, total)
 	if err != nil {
 		return fmt.Errorf("暂存新版本: %w", err)
 	}

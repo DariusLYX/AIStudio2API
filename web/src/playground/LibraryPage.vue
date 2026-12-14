@@ -39,6 +39,8 @@ const playground = usePlayground()
 const handset = useMediaQuery('(max-width: 768px)')
 const { prompts, nextPageToken, loaded, page } = library
 const loadingMore = ref(false)
+const loadFailed = ref(false)
+const loadError = ref('')
 const scroller = ref<HTMLElement>()
 const query = ref('')
 const pending = ref<PromptSummary | null>(null)
@@ -67,21 +69,17 @@ const shown = computed(() => {
   })
 })
 
-// title 返回会话标题，未命名时为占位文字
 function title(item: PromptSummary): string {
   return item.title || t('pg.untitled')
 }
 
-// updatedTime 返回会话更新时间的毫秒时间戳
 function updatedTime(item: PromptSummary): number {
   return Date.parse(item.updated_at)
 }
 
-// now 是相对时间的当前时刻，每分钟更新
 const now = ref(Date.now())
 const clock = window.setInterval(() => (now.value = Date.now()), 60_000)
 
-// relativeFormat 是界面语言的相对时间格式
 const relativeFormat = computed(
   () => new Intl.RelativeTimeFormat(locale.value, { numeric: 'auto' }),
 )
@@ -98,7 +96,6 @@ const dateTimeFormat = computed(
     }),
 )
 
-// relativeTime 按界面语言把更新时间写成相对当前的时间
 function relativeTime(value: string): string {
   const seconds = (new Date(value).getTime() - now.value) / 1000
   const format = relativeFormat.value
@@ -115,7 +112,6 @@ function relativeTime(value: string): string {
   return format.format(Math.round(seconds), 'second')
 }
 
-// menu 是各行共用的更多选项菜单
 const { open: menuOpen, target: menu, toggle: toggleMenu } = useAnchoredMenu<PromptSummary>()
 
 // toggleSort 按官网表头切换排序：升序、降序、恢复默认
@@ -126,18 +122,15 @@ function toggleSort(column: Exclude<SortColumn, ''>): void {
   else sort.value = { column: '', descending: false }
 }
 
-// ariaSort 返回列表头的 aria-sort 值
 function ariaSort(column: SortColumn): 'ascending' | 'descending' | 'none' {
   if (sort.value.column !== column) return 'none'
   return sort.value.descending ? 'descending' : 'ascending'
 }
 
-// openPrompt 打开会话
 function openPrompt(item: PromptSummary): void {
   void router.push(`/prompts/${encodeURIComponent(item.id)}`)
 }
 
-// copy 与官网一样复制会话后打开副本
 async function copy(item: PromptSummary): Promise<void> {
   try {
     const id = newTurnID()
@@ -185,15 +178,12 @@ const pageSize = 100
 // filtering 表示有搜索词或按表头排序，此时搜索与排序作用于全部会话
 const filtering = computed(() => query.value.trim() !== '' || sort.value.column !== '')
 
-// pageRows 是当前页的会话
 const pageRows = computed(() =>
   shown.value.slice(page.value * pageSize, (page.value + 1) * pageSize),
 )
 
-// total 是会话总数，还有未读取的页时为 undefined
 const total = computed(() => (nextPageToken.value === '' ? shown.value.length : undefined))
 
-// hasNext 表示当前页之后还有会话
 const hasNext = computed(
   () => (page.value + 1) * pageSize < shown.value.length || nextPageToken.value !== '',
 )
@@ -207,7 +197,6 @@ async function refresh(): Promise<void> {
   nextPageToken.value = result.next_page_token ?? ''
 }
 
-// loadPage 读取 token 之后的一页会话并追加到列表
 async function loadPage(token: string): Promise<void> {
   const result = await api.promptPage(pageSize, token)
   const known = new Set(prompts.value.map((item) => item.id))
@@ -215,13 +204,11 @@ async function loadPage(token: string): Promise<void> {
   nextPageToken.value = result.next_page_token ?? ''
 }
 
-// fill 按下一页令牌读取，直到第 index 页读满或没有下一页
 async function fill(index: number): Promise<void> {
   while (nextPageToken.value !== '' && prompts.value.length < (index + 1) * pageSize)
     await loadPage(nextPageToken.value)
 }
 
-// turn 翻到前一页或后一页，后一页未读取时先读取，翻页后回到列表顶部
 async function turn(step: number): Promise<void> {
   loadingMore.value = true
   try {
@@ -268,17 +255,34 @@ watch(
   },
 )
 
+// load 读取历史会话列表，列表为空且失败时记录错误供页内重试，不落入空态
+async function load(): Promise<void> {
+  loadFailed.value = false
+  loadError.value = ''
+  try {
+    await refresh()
+    loaded.value = true
+    if (filtering.value) await readAll()
+  } catch (error) {
+    const message = errorText(error)
+    if (prompts.value.length === 0) {
+      loadFailed.value = true
+      loadError.value = message
+    }
+    store.showNotice(message || t('pg.historyLoadFailed'), 'error')
+  }
+}
+
+async function retry(): Promise<void> {
+  loaded.value = false
+  await load()
+}
+
 onMounted(async () => {
   // 回到历史页时在下一帧绘制前恢复上次的滚动位置，滚动所需的布局随这一帧完成，不并入挂载页面的任务
   if (library.scrollTop > 0)
     requestAnimationFrame(() => (scroller.value!.scrollTop = library.scrollTop))
-  try {
-    await refresh()
-  } catch (error) {
-    store.showNotice(errorText(error), 'error')
-  }
-  loaded.value = true
-  if (filtering.value) await readAll()
+  await load()
 })
 
 onBeforeUnmount(() => {
@@ -317,7 +321,14 @@ onBeforeUnmount(() => {
           </label>
         </div>
       </div>
-      <div v-if="!loaded" class="loading-state">
+      <div v-if="loadFailed" class="empty load-error" role="alert">
+        <div class="empty-text">{{ t('pg.historyLoadFailed') }}</div>
+        <div v-if="loadError" class="error-detail">{{ loadError }}</div>
+        <button type="button" ms-button class="ms-button-primary" @click="retry">
+          {{ t('pg.retry') }}
+        </button>
+      </div>
+      <div v-else-if="!loaded" class="loading-state">
         <UiGradientSpinner />
         <div class="loading-text">{{ t('pg.historyLoading') }}</div>
       </div>
@@ -349,6 +360,7 @@ onBeforeUnmount(() => {
               <UiIcon name="chatBubble" :size="20" />
               <div class="card-name-column">
                 <RouterLink
+                  v-tooltip.overflow="title(item)"
                   :to="`/prompts/${encodeURIComponent(item.id)}`"
                   class="name-link"
                   @click.stop
@@ -372,7 +384,9 @@ onBeforeUnmount(() => {
                   </template>
                   <template v-if="item.description">
                     <span class="subtitle-separator">•</span>
-                    <span class="subtitle-description">{{ item.description }}</span>
+                    <span v-tooltip.overflow="item.description" class="subtitle-description">{{
+                      item.description
+                    }}</span>
                   </template>
                 </div>
               </div>
@@ -473,6 +487,7 @@ onBeforeUnmount(() => {
               </td>
               <td class="table-body-cell name-cell" @click="openPrompt(item)">
                 <RouterLink
+                  v-tooltip.overflow="title(item)"
                   :to="`/prompts/${encodeURIComponent(item.id)}`"
                   class="name-link"
                   @click.stop
@@ -496,7 +511,9 @@ onBeforeUnmount(() => {
                   </template>
                   <template v-if="item.description">
                     <span class="subtitle-separator">•</span>
-                    <span class="subtitle-description">{{ item.description }}</span>
+                    <span v-tooltip.overflow="item.description" class="subtitle-description">{{
+                      item.description
+                    }}</span>
                   </template>
                 </div>
               </td>
@@ -827,6 +844,19 @@ onBeforeUnmount(() => {
 .empty-text {
   font-size: 14px;
   line-height: 21px;
+}
+
+.load-error {
+  gap: 8px;
+  text-align: center;
+}
+
+.error-detail {
+  max-width: 480px;
+  color: var(--color-v3-text-var);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }
 
 .loading-state {

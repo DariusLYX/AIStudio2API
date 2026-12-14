@@ -9,6 +9,7 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
+import { buildChatModel } from '@/apiModels'
 import { splitReason } from '@/cooldowns'
 import { useI18n, type TranslationKey } from '@/i18n'
 import {
@@ -37,27 +38,27 @@ const emit = defineEmits<{ close: [] }>()
 const { t, locale, logText } = useI18n()
 const query = ref('')
 const search = useTemplateRef<HTMLInputElement>('search')
-// selectedID 是右侧显示详情的模型
 const selectedID = ref('')
 // detailOpen 是窄屏下是否显示详情，宽屏下列表与详情并排
 const detailOpen = ref(false)
 
-// AccountModel 是账户的一个模型：目录中的模型信息、所属产品分类与该账户在这个模型上最晚结束的冷却
+// ModelGroupKey 是账户模型的分组键：数字为官网产品分类，'build' 为 -build 对话模型，undefined 为其他未分类模型
+type ModelGroupKey = number | 'build' | undefined
+
+// AccountModel 中 cooldown 取该账户在此模型上最晚结束的冷却
 interface AccountModel {
   id: string
   model: Model | undefined
-  family: number | undefined
+  family: ModelGroupKey
   cooldown: Cooldown | undefined
 }
 
-// badgeLabels 是官网模型标记的文案
 const badgeLabels: Record<'Confidential' | 'New' | 'Paid', TranslationKey> = {
   Confidential: 'pg.badgeConfidential',
   New: 'pg.badgeNew',
   Paid: 'pg.badgePaid',
 }
 
-// entries 是账户的全部模型，顺序与账户目录相同
 const entries = computed<AccountModel[]>(() => {
   const account = props.account
   if (account === undefined) return []
@@ -71,24 +72,25 @@ const entries = computed<AccountModel[]>(() => {
   }
   return account.models.map((id) => {
     const model = models.get(id)
+    const official = model && modelFamily(model)
     return {
       id,
       model,
-      family: model && modelFamily(model),
+      family: official !== undefined ? official : buildChatModel({ id }) ? 'build' : undefined,
       cooldown: latest.get(id),
     }
   })
 })
 
-// familyName 返回产品分类的名称，不属于任何产品分类的模型归入其他
-function familyName(family: number | undefined): string {
-  return family === undefined ? t('accounts.modelsOther') : t(categoryLabels[family]!)
+function familyName(family: ModelGroupKey): string {
+  if (family === 'build') return t('channel.assistant')
+  if (family === undefined) return t('accounts.modelsOther')
+  return t(categoryLabels[family]!)
 }
 
-// groups 是按产品分类分组的搜索结果，模型 ID、名称或分类名包含搜索词即命中，不区分大小写
 const groups = computed(() => {
   const needle = query.value.trim().toLowerCase()
-  const families = new Map<number | undefined, AccountModel[]>()
+  const families = new Map<ModelGroupKey, AccountModel[]>()
   for (const entry of entries.value) {
     const text = [entry.id, entry.model?.name ?? '', familyName(entry.family)].join('\n')
     if (!text.toLowerCase().includes(needle)) continue
@@ -96,18 +98,20 @@ const groups = computed(() => {
     if (items) items.push(entry)
     else families.set(entry.family, [entry])
   }
-  // rank 是分类在模型选择面板中的位置，其他排在最后
-  const rank = (family: number | undefined) =>
-    family === undefined ? Infinity : categoryOrder.indexOf(family)
+  // rank 是分组的排序位置：各官网分类在前，Build 对话在其后，其他排在最后
+  const rank = (family: ModelGroupKey) => {
+    if (family === undefined) return categoryOrder.length + 1
+    if (family === 'build') return categoryOrder.length
+    const index = categoryOrder.indexOf(family)
+    return index === -1 ? categoryOrder.length - 1 : index
+  }
   return [...families.entries()]
     .sort(([left], [right]) => rank(left) - rank(right))
     .map(([family, items]) => ({ name: familyName(family), items }))
 })
 
-// cooling 是账户上正在冷却的模型数
 const cooling = computed(() => entries.value.filter((entry) => entry.cooldown).length)
 
-// selected 是显示详情的模型，所选模型被搜索滤掉时为结果中的第一个
 const selected = computed(() => {
   const visible = groups.value.flatMap((group) => group.items)
   return visible.find((entry) => entry.id === selectedID.value) ?? visible[0]
@@ -122,13 +126,11 @@ watch(
   },
 )
 
-// choose 显示一个模型的详情
 function choose(entry: AccountModel): void {
   selectedID.value = entry.id
   detailOpen.value = true
 }
 
-// summary 是对话框标题下的一行：模型数、账户权益与冷却中的模型数
 const summary = computed(() => {
   const account = props.account
   if (account === undefined) return ''
@@ -142,7 +144,6 @@ const summary = computed(() => {
   ].join(' · ')
 })
 
-// facts 是详情中的上限与日期
 const facts = computed(() => {
   const model = selected.value?.model
   const details = model?.details
@@ -173,7 +174,6 @@ const facts = computed(() => {
   ]
 })
 
-// description 是官网模型卡片的简介，没有简介时为与名称不同的目录描述
 const description = computed(() => {
   const model = selected.value?.model
   if (model === undefined) return ''
@@ -181,7 +181,6 @@ const description = computed(() => {
   return model.description !== model.name ? (model.description ?? '') : ''
 })
 
-// badges 与 capabilities 是所选模型的官网标记与能力名称
 const badges = computed(() =>
   selected.value?.model ? modelBadges(selected.value.model, 'All') : [],
 )
@@ -189,16 +188,13 @@ const capabilities = computed(() =>
   selected.value?.model ? capabilityNames(selected.value.model, t) : [],
 )
 
-// reason 是所选模型当前冷却的上游错误原文
 const reason = computed(() => splitReason(selected.value?.cooldown?.reason).text)
 
-// cooldownCategory 返回冷却类型的界面文字
 function cooldownCategory(cooldown: Cooldown): string {
   const category = splitReason(cooldown.reason).category
   return category ? logText(category) : t('cooldowns.other')
 }
 
-// untilText 返回冷却结束的本地时刻与距今的相对时间
 function untilText(cooldown: Cooldown): string {
   const until = Date.parse(cooldown.until)
   const seconds = Math.max(1, Math.round((until - Date.now()) / 1000))
@@ -221,7 +217,6 @@ function untilText(cooldown: Cooldown): string {
   return `${time} · ${relative}`
 }
 
-// restoreFocus 在对话框关闭后把焦点放回打开它的按钮
 function restoreFocus(event: Event): void {
   event.preventDefault()
   props.trigger?.focus()

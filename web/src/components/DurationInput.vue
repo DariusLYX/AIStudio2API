@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import UiSelect from './UiSelect.vue'
 
@@ -25,19 +25,53 @@ function seconds(value: string): number {
   )
 }
 
-// unit 是编辑时使用的单位，初始为整分钟时用分钟，否则用秒
-const unit = ref<'m' | 's'>(seconds(model.value) > 0 && seconds(model.value) % 60 === 0 ? 'm' : 's')
-
-// write 以数值与单位写回 Go 时长
-function write(value: number): void {
-  model.value = `${value}${unit.value}`
+// formatAmount 按当前单位格式化秒数；换算非整数时保留最多 4 位小数，不改写已保存时长
+function formatAmount(totalSeconds: number, currentUnit: 'm' | 's'): string {
+  const value = totalSeconds / units[currentUnit]!
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)))
 }
 
-// changeUnit 切换单位并按新单位写回同一时长
+const unit = ref<'m' | 's'>(seconds(model.value) > 0 && seconds(model.value) % 60 === 0 ? 'm' : 's')
+// draft 是输入框当前文字，允许暂时清空或键入非法值而不破坏已保存时长
+const draft = ref(formatAmount(seconds(model.value), unit.value))
+
+watch(
+  () => model.value,
+  (next) => {
+    const parsed = Number(draft.value)
+    const nextSeconds = seconds(next)
+    if (
+      draft.value.trim() === '' ||
+      !Number.isFinite(parsed) ||
+      Math.abs(parsed * units[unit.value]! - nextSeconds) > 1e-4
+    ) {
+      draft.value = formatAmount(nextSeconds, unit.value)
+    }
+  },
+)
+
+// onInput 仅在合法正数时写回 Go 时长，小数分钟折算为整秒
+function onInput(raw: string): void {
+  draft.value = raw
+  if (raw.trim() === '') return
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed <= 0) return
+  if (unit.value === 'm' && !Number.isInteger(parsed)) {
+    const total = Math.round(parsed * 60)
+    if (total > 0) model.value = `${total}s`
+    return
+  }
+  model.value = `${parsed}${unit.value}`
+}
+
+function onBlur(): void {
+  draft.value = formatAmount(seconds(model.value), unit.value)
+}
+
+// changeUnit 只切换显示单位，不改写已保存时长
 function changeUnit(next: 'm' | 's'): void {
-  const total = seconds(model.value)
   unit.value = next
-  write(next === 'm' ? total / 60 : total)
+  draft.value = formatAmount(seconds(model.value), next)
 }
 </script>
 
@@ -48,10 +82,11 @@ function changeUnit(next: 'm' | 's'): void {
         :id="props.id"
         type="number"
         min="1"
-        step="1"
-        :value="seconds(model) / units[unit]!"
+        :step="unit === 'm' ? 'any' : '1'"
+        :value="draft"
         :class="inputClass"
-        @change="write(Number(($event.target as HTMLInputElement).value))"
+        @input="onInput(($event.target as HTMLInputElement).value)"
+        @blur="onBlur"
       />
     </div>
     <div class="w-28 shrink-0">

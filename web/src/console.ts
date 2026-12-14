@@ -24,21 +24,57 @@ const logs = shallowRef<AdminLog[]>([])
 const accounts = ref<Account[]>([])
 // accountTasks 是服务端运行中与已结束、尚未关闭的添加或重新登录账户任务
 const accountTasks = ref<AccountTask[]>([])
-// catalogModels 是管理目录中的全部模型
 const catalogModels = ref<Model[]>([])
 const cooldowns = ref<Cooldown[]>([])
 // requests 是页面打开以来的请求，最近开始的在前，每次变化替换整个数组
 const requests = shallowRef<RequestSummary[]>([])
 const config = ref<ServiceConfig | null>(null)
+// callableCatalog 是管理目录中本服务调用得了的模型，选模型的页面只列出它们
+const callableCatalog = computed(() => catalogModels.value.filter((model) => !model.unavailable))
 // models 是公开 API 中提供的模型，API 试用页与接入页只列出它们
 const models = computed(() =>
-  catalogModels.value.filter((model) => apiVisible(model, config.value)),
+  callableCatalog.value.filter((model) => apiVisible(model, config.value)),
 )
 const update = ref<UpdateStatus | null>(null)
 const startPending = ref(false)
 const stopPending = ref(false)
+const refreshingRequests = ref(false)
 const launchCancellationRequested = ref(false)
-const notice = reactive({ message: '', tone: 'success' as 'success' | 'error' })
+const notice = reactive({ id: 0, message: '', tone: 'success' as 'success' | 'info' | 'error' })
+// floatBottomOffset 是底部固定栏占用的高度，单位 px，右下浮层栈从其上方开始排列
+const floatBottomOffset = ref(0)
+const settingsUnsaved = ref(false)
+// pendingLeave 是设置未保存时等待用户确认的离开或退出动作，非空时显示站内确认框
+const pendingLeave = shallowRef<(() => void) | null>(null)
+// discardSettingsAction 由设置页登记，确认放弃修改时还原表单
+let discardSettingsAction: (() => void) | null = null
+
+function registerSettingsDiscard(action: (() => void) | null): void {
+  discardSettingsAction = action
+}
+
+// requestUnsavedLeave 在设置页存在未保存修改时打开站内确认框，否则立即执行动作
+function requestUnsavedLeave(action: () => void): void {
+  if (!settingsUnsaved.value) {
+    action()
+    return
+  }
+  pendingLeave.value = action
+}
+
+function confirmUnsavedLeave(): void {
+  const action = pendingLeave.value
+  pendingLeave.value = null
+  discardSettingsAction?.()
+  settingsUnsaved.value = false
+  action?.()
+}
+
+function cancelUnsavedLeave(): void {
+  pendingLeave.value = null
+}
+// disconnected 表示管理事件流持续断开超过防抖时限，正在等待自动重连
+const disconnected = ref(false)
 const loading = reactive({
   status: true,
   accounts: true,
@@ -49,7 +85,8 @@ const loading = reactive({
 })
 const errors = reactive({ accounts: '', models: '', requests: '', cooldowns: '', config: '' })
 // pendingDelete 为撤销时限内尚未提交的账户删除
-const pendingDelete = shallowRef<{ accounts: Account[]; timer: number } | null>(null)
+const pendingDelete = shallowRef<{ id: number; accounts: Account[] } | null>(null)
+let deleteSequence = 0
 const deletingAccounts = ref(new Set<string>())
 const visibleAccounts = computed(() =>
   accounts.value.filter(
@@ -59,7 +96,6 @@ const visibleAccounts = computed(() =>
   ),
 )
 
-// stopSteps 是生成服务的停止步骤
 const stopSteps = new Set<ServiceStatus['transition']>([
   'cancel_requests',
   'wait_catalog_stop',
@@ -81,21 +117,26 @@ const serviceState = computed<'unavailable' | 'running' | 'launching' | 'stoppin
 watch(status, (value) => value && syncServerClock(value.time))
 
 let eventConnection: EventSource | undefined
-let noticeTimer: number | undefined
+let disconnectTimer: number | undefined
+let hasOpenedEvents = false
+let replacingLogs = false
+let replacingRequests = false
 let pendingLogs: AdminLog[] = []
 let logFlushTimer: number | undefined
+let logFlushFrame = 0
+let pendingRequests: RequestSummary[] = []
+let requestFlushTimer: number | undefined
 
-// showNotice 显示一次操作结果，成功提示 3.2 秒后关闭，错误提示保留到手动关闭或下一条提示
-function showNotice(message: string, tone: 'success' | 'error'): void {
+// showNotice 显示一次操作结果，成功与提示的倒计时由浮层组件管理，错误提示保留到手动关闭或下一条提示
+function showNotice(message: string, tone: 'success' | 'info' | 'error'): void {
+  notice.id++
   notice.message = message
   notice.tone = tone
-  window.clearTimeout(noticeTimer)
-  if (tone === 'success') noticeTimer = window.setTimeout(closeNotice, 3200)
 }
 
-// closeNotice 关闭当前提示
-function closeNotice(): void {
-  window.clearTimeout(noticeTimer)
+// closeNotice 关闭当前提示；给出 id 时只在仍为该条提示时关闭
+function closeNotice(id?: number): void {
+  if (id !== undefined && notice.id !== id) return
   notice.message = ''
 }
 
@@ -169,37 +210,41 @@ async function loadConfig(): Promise<void> {
   }
 }
 
-// loadAccountData 刷新账户、模型目录与服务状态
 async function loadAccountData(): Promise<void> {
   await Promise.all([loadAccounts(), loadModels(), loadStatus()])
 }
 
-// loadRequestData 刷新请求列表与冷却
+let requestRefreshCount = 0
+
 async function loadRequestData(): Promise<void> {
-  await Promise.all([loadRequests(), loadCooldowns()])
+  requestRefreshCount++
+  refreshingRequests.value = true
+  try {
+    await Promise.all([loadRequests(), loadCooldowns()])
+  } finally {
+    if (--requestRefreshCount === 0) refreshingRequests.value = false
+  }
 }
 
 // deleteAccounts 隐藏账户并在撤销时限结束后删除，新的删除会先提交上一批
 function deleteAccounts(accounts: Account[]): void {
   void commitDelete()
-  pendingDelete.value = { accounts, timer: window.setTimeout(() => void commitDelete(), 6000) }
+  pendingDelete.value = { id: ++deleteSequence, accounts }
 }
 
-// undoDelete 撤销尚未提交的账户删除
 function undoDelete(): void {
   if (pendingDelete.value === null) return
-  window.clearTimeout(pendingDelete.value.timer)
   pendingDelete.value = null
 }
 
 // committingDelete 跟踪已发出、尚未完成的账户删除请求，新的添加或导入入口先等它结束
 let committingDelete: Promise<void> | null = null
 
-// commitDelete 立即提交等待中的账户删除并等待进行中的删除结束，页面关闭时使用 keepalive 请求
-async function commitDelete(keepalive = false): Promise<void> {
+// commitDelete 立即提交等待中的账户删除并等待进行中的删除结束
+// 页面关闭时以 keepalive 发出；给出 id 时只在仍为该批删除时提交
+async function commitDelete(keepalive = false, id?: number): Promise<void> {
   const pending = pendingDelete.value
-  if (pending !== null) {
-    window.clearTimeout(pending.timer)
+  if (pending !== null && (id === undefined || pending.id === id)) {
     pendingDelete.value = null
     const ids = pending.accounts.map((account) => account.id)
     deletingAccounts.value = new Set([...deletingAccounts.value, ...ids])
@@ -224,7 +269,6 @@ async function commitDelete(keepalive = false): Promise<void> {
   if (committingDelete !== null) await committingDelete
 }
 
-// flushDelete 在页面隐藏时提交等待中的删除
 function flushDelete(): void {
   void commitDelete(true)
 }
@@ -283,15 +327,44 @@ async function stopService(): Promise<void> {
 
 function flushLogs(): void {
   logFlushTimer = undefined
-  logs.value = logs.value.concat(pendingLogs).slice(-2000)
+  logFlushFrame = 0
+  if (pendingLogs.length === 0) return
+  if (replacingLogs) {
+    logs.value = pendingLogs.slice(-10000)
+    replacingLogs = false
+  } else {
+    logs.value = logs.value.concat(pendingLogs).slice(-10000)
+  }
   pendingLogs = []
 }
 
 function resetLogs(): void {
   pendingLogs = []
+  replacingLogs = false
   window.clearTimeout(logFlushTimer)
+  cancelAnimationFrame(logFlushFrame)
   logFlushTimer = undefined
+  logFlushFrame = 0
   logs.value = []
+}
+
+// flushRequests 把连续到达的请求事件合批写入，一批只更新一次请求列表；重连快照不含在途请求时清空旧列表
+function flushRequests(): void {
+  requestFlushTimer = undefined
+  if (pendingRequests.length === 0 && !replacingRequests) return
+  let next = replacingRequests ? [] : requests.value
+  replacingRequests = false
+  for (const incoming of pendingRequests) next = upsertRequest(next, incoming)
+  pendingRequests = []
+  requests.value = next
+}
+
+function resetRequests(): void {
+  pendingRequests = []
+  replacingRequests = false
+  window.clearTimeout(requestFlushTimer)
+  requestFlushTimer = undefined
+  requests.value = []
 }
 
 async function clearLogs(): Promise<void> {
@@ -322,7 +395,6 @@ function upsertRequest(items: RequestSummary[], incoming: RequestSummary): Reque
   return next
 }
 
-// updateAccount 用接口返回的账户替换列表中的同一账户
 function updateAccount(account: Account): void {
   const index = accounts.value.findIndex((item) => item.id === account.id)
   if (index !== -1) accounts.value[index] = account
@@ -333,7 +405,8 @@ const restartTimeout = 60_000
 // restartStalled 表示在线更新后超过 restartTimeout 仍没有新版本接管
 const restartStalled = ref(false)
 
-// waitForRestart 在线更新后每秒查一次新进程是否接管，接管后刷新页面：状态接口返回其他版本或要求重新登录都表示旧进程已退出；超过 restartTimeout 时置 restartStalled 并继续等待
+// waitForRestart 在线更新后每秒探测新进程是否接管，状态返回其他版本或要求重新登录即刷新页面
+// 超过 restartTimeout 后置 restartStalled 并继续等待
 function waitForRestart(previous = status.value?.version, startedAt = Date.now()): void {
   eventConnection?.close()
   window.setTimeout(async () => {
@@ -350,8 +423,17 @@ function waitForRestart(previous = status.value?.version, startedAt = Date.now()
   }, 1000)
 }
 
+function markConnected(): void {
+  if (disconnectTimer !== undefined) {
+    window.clearTimeout(disconnectTimer)
+    disconnectTimer = undefined
+  }
+  disconnected.value = false
+}
+
 // handleAdminEvent 应用一条管理事件，各区域在收到第一份快照时结束加载
 function handleAdminEvent(event: AdminEvent): void {
+  markConnected()
   if (event.type === 'status') {
     status.value = event.data
     loading.status = false
@@ -359,7 +441,13 @@ function handleAdminEvent(event: AdminEvent): void {
   }
   if (event.type === 'log') {
     pendingLogs.push(event.data)
-    if (logFlushTimer === undefined) logFlushTimer = window.setTimeout(flushLogs, 250)
+    if (!replacingLogs && logs.value.length === 0 && document.visibilityState === 'visible') {
+      // 首屏尚无日志且页面可见时在下一帧立即刷出，避免白等 250ms 批处理窗口
+      if (logFlushFrame === 0 && logFlushTimer === undefined)
+        logFlushFrame = requestAnimationFrame(flushLogs)
+    } else if (logFlushTimer === undefined && logFlushFrame === 0) {
+      logFlushTimer = window.setTimeout(flushLogs, 250)
+    }
     return
   }
   if (event.type === 'accounts') {
@@ -375,23 +463,58 @@ function handleAdminEvent(event: AdminEvent): void {
   if (event.type === 'cooldowns') {
     cooldowns.value = event.data
     loading.cooldowns = false
+    // 服务端初始快照紧随 cooldowns 发出当前在途请求，短窗口内无请求到达即表示快照为空
+    if (replacingRequests && requestFlushTimer === undefined)
+      requestFlushTimer = window.setTimeout(flushRequests, 150)
     return
   }
   if (event.type === 'account_tasks') {
     accountTasks.value = event.data.tasks
     return
   }
-  requests.value = upsertRequest(requests.value, event.data)
+  pendingRequests.push(event.data)
+  if (pendingRequests.length === 1 && requestFlushTimer !== undefined) {
+    window.clearTimeout(requestFlushTimer)
+    requestFlushTimer = undefined
+  }
+  if (requestFlushTimer === undefined) requestFlushTimer = window.setTimeout(flushRequests, 32)
 }
 
 // startConsole 订阅管理事件并读取设置，状态、账户、模型、冷却、日志与请求取自事件流的初始快照
 function startConsole(): void {
   window.addEventListener('pagehide', flushDelete)
-  eventConnection = openAdminEvents(handleAdminEvent, () => {
-    resetLogs()
-    requests.value = []
-    loading.requests = false
-  })
+  hasOpenedEvents = false
+  eventConnection = openAdminEvents(
+    handleAdminEvent,
+    () => {
+      markConnected()
+      if (!hasOpenedEvents) {
+        hasOpenedEvents = true
+        resetLogs()
+        resetRequests()
+      } else {
+        // 重连时保留已有日志与请求，等新快照到达后再整批替换
+        pendingLogs = []
+        window.clearTimeout(logFlushTimer)
+        cancelAnimationFrame(logFlushFrame)
+        logFlushTimer = undefined
+        logFlushFrame = 0
+        replacingLogs = true
+        pendingRequests = []
+        window.clearTimeout(requestFlushTimer)
+        requestFlushTimer = undefined
+        replacingRequests = true
+      }
+      loading.requests = false
+    },
+    () => {
+      if (disconnected.value || disconnectTimer !== undefined) return
+      disconnectTimer = window.setTimeout(() => {
+        disconnectTimer = undefined
+        disconnected.value = true
+      }, 3000)
+    },
+  )
   void loadConfig()
   api.updateStatus().then(
     (value) => (update.value = value),
@@ -403,17 +526,27 @@ function startConsole(): void {
 function stopConsole(): void {
   eventConnection?.close()
   eventConnection = undefined
+  markConnected()
+  hasOpenedEvents = false
+  replacingLogs = false
+  replacingRequests = false
   status.value = null
   loading.status = true
   accountTasks.value = []
   window.clearTimeout(logFlushTimer)
-  window.clearTimeout(noticeTimer)
+  cancelAnimationFrame(logFlushFrame)
+  logFlushTimer = undefined
+  logFlushFrame = 0
+  window.clearTimeout(requestFlushTimer)
+  requestFlushTimer = undefined
   notice.message = ''
+  floatBottomOffset.value = 0
+  settingsUnsaved.value = false
+  pendingLeave.value = null
   window.removeEventListener('pagehide', flushDelete)
   flushDelete()
 }
 
-// useConsole 返回管理端共享的服务数据与操作
 export function useConsole() {
   return {
     status,
@@ -422,6 +555,7 @@ export function useConsole() {
     accountTasks,
     visibleAccounts,
     catalogModels,
+    callableCatalog,
     models,
     cooldowns,
     requests,
@@ -430,6 +564,14 @@ export function useConsole() {
     loading,
     errors,
     notice,
+    floatBottomOffset,
+    settingsUnsaved,
+    pendingLeave,
+    registerSettingsDiscard,
+    requestUnsavedLeave,
+    confirmUnsavedLeave,
+    cancelUnsavedLeave,
+    disconnected,
     pendingDelete,
     serviceState,
     startPending,
@@ -438,6 +580,7 @@ export function useConsole() {
     closeNotice,
     loadAccountData,
     loadRequestData,
+    refreshingRequests,
     updateAccount,
     deleteAccounts,
     undoDelete,

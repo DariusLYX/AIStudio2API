@@ -10,30 +10,30 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/shirou/gopsutil/v4/process"
+	"github.com/Mag1cFall/AIStudio2API/internal/procscan"
 )
 
 const (
 	// firefoxDefaultDebugPort 是 Firefox 仅传 --remote-debugging-port 不给端口值时的默认端口
 	firefoxDefaultDebugPort = "9222"
-	// ownCamoufoxProfilePrefix 与 ownCamoufoxProfileLock 标识本服务自建的 Camoufox 临时 profile，与 camoufoxnative 保持一致
+	// ownCamoufoxProfilePrefix 与 ownCamoufoxProfileLock 标识本服务自建的 Camoufox 临时 profile
+	// 取值需与 camoufoxnative 保持一致
 	ownCamoufoxProfilePrefix = "aistudio-camoufox-"
 	ownCamoufoxProfileLock   = ".aistudio2api-profile.lock"
 )
 
 // DebugAddresses 从本机进程命令行找出开启远程调试端口的浏览器（Chromium 与 Firefox 内核），返回去重排序后的 127.0.0.1:端口
 func DebugAddresses(ctx context.Context) ([]string, error) {
-	processes, err := process.ProcessesWithContext(ctx)
+	processes, err := procscan.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("列出本机进程: %w", err)
 	}
 	var addresses []string
 	for _, item := range processes {
-		args, err := item.CmdlineSliceWithContext(ctx)
-		if err != nil {
+		if len(item.Args) == 0 {
 			continue
 		}
-		if address := debugAddress(args); address != "" && !slices.Contains(addresses, address) {
+		if address := debugAddress(item.Args); address != "" && !slices.Contains(addresses, address) {
 			addresses = append(addresses, address)
 		}
 	}
@@ -41,7 +41,8 @@ func DebugAddresses(ctx context.Context) ([]string, error) {
 	return addresses, nil
 }
 
-// debugAddress 从浏览器进程参数取出远程调试地址，端口为 0 时读取 Chromium 的 DevToolsActivePort 或 Firefox 的 WebDriverBiDiServer.json，并跳过本服务自建的 Camoufox profile
+// debugAddress 从进程命令行提取浏览器远程调试地址（127.0.0.1:<port>），跳过本服务自建的 Camoufox profile
+// 端口为 0 时，优先读取 Chromium 的 DevToolsActivePort，否则读取 Firefox 的 WebDriverBiDiServer.json
 func debugAddress(args []string) string {
 	port, dataDirectory, profileDirectory := "", "", ""
 	for i := 0; i < len(args); i++ {
@@ -94,13 +95,11 @@ func debugAddress(args []string) string {
 	return "127.0.0.1:" + port
 }
 
-// isPortArg 报告参数是否为 0..65535 的端口字符串
 func isPortArg(value string) bool {
 	number, err := strconv.Atoi(strings.TrimSpace(value))
 	return err == nil && number >= 0 && number <= 65535
 }
 
-// isOwnCamoufoxProfile 判断 profile 目录是否属于本服务启动的 Camoufox 进程
 func isOwnCamoufoxProfile(directory string) bool {
 	if strings.HasPrefix(filepath.Base(filepath.Clean(directory)), ownCamoufoxProfilePrefix) {
 		return true
@@ -109,7 +108,6 @@ func isOwnCamoufoxProfile(directory string) bool {
 	return err == nil
 }
 
-// readBiDiActivePort 从 Firefox profile 目录的 WebDriverBiDiServer.json 读取动态分配的 BiDi 端口
 func readBiDiActivePort(directory string) string {
 	data, err := os.ReadFile(filepath.Join(directory, "WebDriverBiDiServer.json"))
 	if err != nil {

@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
-// BenefitTier 表示 AI Studio 返回的账户权益等级
+// BenefitTier 表示 docs/protocol.md「账户权益」定义的 AI Studio 账户权益等级
 type BenefitTier int64
 
 const (
@@ -21,6 +22,7 @@ const (
 	BenefitTierPlus BenefitTier = 3
 )
 
+// tieredRPCMethods 是按 docs/protocol.md「账户权益」需要注入 X-AIStudio-G1-Tier 的 MakerSuite RPC
 var tieredRPCMethods = map[string]struct{}{
 	"GenerateContent":          {},
 	"CountTokens":              {},
@@ -48,7 +50,7 @@ func (tier BenefitTier) String() string {
 	}
 }
 
-// HeaderValue 返回官网 RPC 使用的权益请求头值
+// HeaderValue 返回账户权益在官网的标识：Plus 为 TIER0，Pro 为 TIER1，Ultra 为 TIER2，其余为空
 func (tier BenefitTier) HeaderValue() string {
 	switch tier {
 	case BenefitTierPro:
@@ -62,14 +64,21 @@ func (tier BenefitTier) HeaderValue() string {
 	}
 }
 
-// setBenefitTier 记录账户的权益等级
+// RequestHeaderValue 返回 RPC 请求的 X-AIStudio-G1-Tier 值，官网只对 Pro 与 Ultra 账户发出该请求头
+func (tier BenefitTier) RequestHeaderValue() string {
+	if tier == BenefitTierPlus {
+		return ""
+	}
+	return tier.HeaderValue()
+}
+
 func (c *Client) setBenefitTier(accountID string, tier BenefitTier) {
 	c.tierMu.Lock()
 	c.tiers[accountID] = tier
 	c.tierMu.Unlock()
 }
 
-// DecodeBenefitTier 解码 GetAiStudioBenefitTier 响应正文为账户权益等级
+// DecodeBenefitTier 解码 GetAiStudioBenefitTier 响应（[]、[null]、[0] 均为 Free，超出 0..3 返回协议错误）
 func DecodeBenefitTier(raw []byte) (BenefitTier, error) {
 	return decodeBenefitTier(raw)
 }
@@ -109,7 +118,7 @@ func (c *Client) applyBenefitTier(method string, accountID string, header http.H
 	c.tierMu.RLock()
 	tier := c.tiers[strings.TrimSpace(accountID)]
 	c.tierMu.RUnlock()
-	if value := tier.HeaderValue(); value != "" {
+	if value := tier.RequestHeaderValue(); value != "" {
 		header.Set("X-AIStudio-G1-Tier", value)
 	}
 }
@@ -165,6 +174,26 @@ func NoMoreEligibleAccounts(err error) bool {
 	return errors.Is(err, ErrNoEligibleAccount) || errors.As(err, &access)
 }
 
+const (
+	// modelUnavailablePaidKey 表示模型只对付费 API key 开放，任何账户的订阅权益都调用不了
+	modelUnavailablePaidKey = "paid_api_key"
+	// modelUnavailableNoMethods 表示上游没有为模型提供任何方法
+	modelUnavailableNoMethods = "no_methods"
+)
+
+// modelUnavailableReason 返回本服务调用不了模型的原因，调用得了时为空
+// access_modes 非空且取值都是 1 的模型只能用付费 API key 调用，官方 API key 不作为上游凭据；含其他取值的模型不判断
+func modelUnavailableReason(model Model) string {
+	switch {
+	case len(model.AccessModes) > 0 && !slices.ContainsFunc(model.AccessModes, func(mode int64) bool { return mode != 1 }):
+		return modelUnavailablePaidKey
+	case len(model.Methods) == 0:
+		return modelUnavailableNoMethods
+	}
+	return ""
+}
+
+// modelAllowedByTier 按 docs/protocol.md「账户权益」校验账户权益是否满足模型 AccessModes（3=Pro/Ultra，4=Ultra）
 func modelAllowedByTier(model Model, tier BenefitTier) bool {
 	if len(model.AccessModes) == 0 {
 		return true

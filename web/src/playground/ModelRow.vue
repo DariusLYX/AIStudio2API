@@ -18,7 +18,6 @@ const monthFormat = computed(
 )
 const numberFormat = computed(() => new Intl.NumberFormat(locale.value))
 
-// badgeLabels 是模型标记的文案
 const badgeLabels: Record<'Confidential' | 'New' | 'Paid', TranslationKey> = {
   Confidential: 'pg.badgeConfidential',
   New: 'pg.badgeNew',
@@ -39,14 +38,14 @@ const props = defineProps<{
   selected: boolean
   // agentModel 是 agent 所用模型的名称，有值时显示所选模型标记与按所配置模型计价的说明
   agentModel?: string | undefined
-  // agentLocked 表示所选模型标记不能打开选择面板
   agentLocked?: boolean
 }>()
 const emit = defineEmits<{ choose: []; agent: [] }>()
 const { t } = useI18n()
 const starred = computed(() => starredModels.value.has(props.model.id))
+const badges = computed(() => modelBadges(props.model, props.category))
+const prices = computed(() => (props.agentModel ? [] : priceLines(props.model, t)))
 
-// openAgent 打开 agent 所用模型的选择面板，不选中本行模型
 function openAgent(event: Event): void {
   event.stopPropagation()
   if (!props.agentLocked) emit('agent')
@@ -61,13 +60,9 @@ function openAgent(event: Event): void {
         <div class="row-header-text">
           <div class="model-title">
             <span class="model-title-text">{{ model.name }}</span>
-            <span
-              v-for="badge in modelBadges(model, category)"
-              :key="badge"
-              class="badge"
-              :class="badge.toLowerCase()"
-              >{{ t(badgeLabels[badge]) }}</span
-            >
+            <span v-for="badge in badges" :key="badge" class="badge" :class="badge.toLowerCase()">{{
+              t(badgeLabels[badge])
+            }}</span>
           </div>
           <span class="model-subtitle">{{ model.id }}</span>
         </div>
@@ -86,7 +81,7 @@ function openAgent(event: Event): void {
           <span>{{ model.details?.summary || model.description }}</span>
         </li>
         <li
-          v-for="(line, lineIndex) in agentModel ? [] : priceLines(model, t)"
+          v-for="(line, lineIndex) in prices"
           :key="`price-${lineIndex}`"
           v-tooltip.left="line.tooltip ?? ''"
         >
@@ -214,6 +209,7 @@ function openAgent(event: Event): void {
 .model-row {
   display: grid;
   grid-template-columns: 1fr auto;
+  contain: layout style;
   border-radius: 8px;
 }
 

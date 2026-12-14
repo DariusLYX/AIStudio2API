@@ -25,7 +25,24 @@ type ProtectedResponse struct {
 	Proof      string
 }
 
-// protectedMessage 是受保护请求通道上以 { 开头的控制消息：界面运行时先是带 proof 的发出标记，之后是状态码与响应头，最后是结束标记或错误；其余消息为 Base64 正文块
+type protectedSentKey struct{}
+
+// WithProtectedSent 注册受保护请求实际发出到上游时的回调
+func WithProtectedSent(ctx context.Context, onSent func()) context.Context {
+	if onSent == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, protectedSentKey{}, onSent)
+}
+
+// ProtectedSent 返回上下文中注册的受保护请求发出回调，没有时返回 nil
+func ProtectedSent(ctx context.Context) func() {
+	onSent, _ := ctx.Value(protectedSentKey{}).(func())
+	return onSent
+}
+
+// protectedMessage 是受保护请求 BiDi 通道上以 '{' 开头的控制消息，其余消息为 Base64 正文块
+// 消息顺序：界面运行时先发带 proof 的发出标记，随后是状态码与响应头，最后是结束标记或错误
 type protectedMessage struct {
 	Sent  bool   `json:"sent"`
 	Proof string `json:"proof"`
@@ -36,7 +53,7 @@ type protectedMessage struct {
 	Error   string      `json:"error"`
 }
 
-// protectedSendKey 是让页面在用户输入的处理中发出受保护请求的一次 Pause 按键
+// protectedSendKey 为一次 WebDriver Pause（U+E00B）可信按键，用于以用户激活触发页面发出受保护请求
 var protectedSendKey = []any{map[string]any{"type": "key", "id": "keyboard", "actions": []any{
 	map[string]any{"type": "keyDown", "value": ""},
 	map[string]any{"type": "keyUp", "value": ""},
@@ -45,7 +62,9 @@ var protectedSendKey = []any{map[string]any{"type": "key", "id": "keyboard", "ac
 // protectedGrantBatch 是 Go 端每消费多少个正文块向页面授予一次额度，页面的初始额度为它的两倍
 const protectedGrantBatch = 4
 
-// protectedPump 是页面内等 request.xhr 收到响应头后经通道依次发出状态码与响应头、按 65536 个 UTF-16 码元分块并以 UTF-8 编码的 Base64 正文块与结束标记的语句，正文块受 request.credit 额度限制；page、id、request、failure、loaded、next 与 emit 由外层函数定义
+// protectedPump 在页面内流式转发 request.xhr 的响应头、正文块与结束/错误标记到 BiDi 通道
+// 正文按 65536 UTF-16 码元分块（避开代理对截断）以 UTF-8 Base64 发送，并受 request.credit 流控
+// 依赖外层函数作用域提供 page、id、request、failure、loaded、next 与 emit
 const protectedPump = `
   (async () => {
     try {
@@ -85,7 +104,8 @@ const protectedPump = `
   })();
 `
 
-// protectedSend 是页面内以 XMLHttpRequest 发起受保护请求并经通道发出响应的函数声明，activate 非空时在下一次可信按键的处理中发起并拦下该按键；参数依次为 Worker 页面对象、请求 ID、URL、请求头 JSON、正文、activate 与通道
+// protectedSend 在页面内通过 XMLHttpRequest 发起受保护请求并经 protectedPump 流式回传响应
+// activate 非空时等待下一次可信按键并在捕获阶段拦截该按键后发出，初始流控额度 credit=8
 const protectedSend = `(page, id, url, headers, body, activate, emit) => {
   const xhr = new XMLHttpRequest();
   const request = {xhr, credit: 8, resume: null};
@@ -130,6 +150,7 @@ const protectedSend = `(page, id, url, headers, body, activate, emit) => {
     removeEventListener("keyup", keyup, true);
   };
   request.release = () => {
+    page.pause?.release(send);
     removeEventListener("keydown", keydown, true);
     removeEventListener("keyup", keyup, true);
     if (xhr.readyState === 0) {
@@ -138,14 +159,17 @@ const protectedSend = `(page, id, url, headers, body, activate, emit) => {
     }
   };
   if (activate) {
-    addEventListener("keydown", keydown, true);
-    addEventListener("keyup", keyup, true);
+    if (page.pause) {
+      page.pause.arm(send);
+    } else {
+      addEventListener("keydown", keydown, true);
+      addEventListener("keyup", keyup, true);
+    }
   } else {
     send();
   }
 ` + protectedPump + `}`
 
-// protectedCancel 是中止并删除受保护请求的函数声明
 const protectedCancel = `(page, id) => {
   const request = page.requests?.get(id);
   request?.release();
@@ -154,7 +178,6 @@ const protectedCancel = `(page, id) => {
   page.requests?.delete(id);
 }`
 
-// protectedGrant 是为受保护请求增加正文块额度并唤醒等待中的读取的函数声明
 const protectedGrant = `(page, id, count) => {
   const request = page.requests?.get(id);
   if (!request) return;
@@ -163,7 +186,8 @@ const protectedGrant = `(page, id, count) => {
   request.resume = null;
 }`
 
-// SendProtected 通过固定指纹 Camoufox 页面发送请求，保留原生 TLS、HTTP/2、请求头、Cookie 和页面指纹；请求头带 Priority: u=0 时在一次 Pause 按键的处理中发出
+// SendProtected 通过固定指纹 Camoufox 页面发送受保护请求，保留原生 TLS、HTTP/2、Cookie 与页面指纹
+// 请求头带 Priority: u=0 时经一次可信 Pause 按键激活后发出
 func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers http.Header, body []byte) (*ProtectedResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -172,13 +196,13 @@ func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers 
 	worker.mu.Lock()
 	if worker.closed {
 		worker.mu.Unlock()
-		worker.inputMu.Unlock()
+		worker.unlockInput()
 		return nil, errors.New("Camoufox runtime 已关闭")
 	}
 	client := worker.client
 	contextID, page := worker.beginRequest()
 	worker.mu.Unlock()
-	worker.inputMu.Unlock()
+	worker.unlockInput()
 	response, err := worker.sendProtected(ctx, client, contextID, page, rawURL, headers, body)
 	if err != nil {
 		worker.finishRequest(contextID)
@@ -186,13 +210,19 @@ func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers 
 	return response, err
 }
 
-// sendProtected 在 contextID 标签页的 WAA 页面对象中发出受保护请求并等待响应头
 func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, contextID string, page pageHandle, rawURL string, headers http.Header, body []byte) (*ProtectedResponse, error) {
 	encodedHeaders, err := json.Marshal(browserRequestHeaders(headers))
 	if err != nil {
 		return nil, fmt.Errorf("编码浏览器请求头: %w", err)
 	}
 	requestID := rand.Text()
+	if strings.HasSuffix(rawURL, generateContentPath) {
+		leaveDirect, err := worker.enterDirectGenerate(ctx, contextID)
+		if err != nil {
+			return nil, fmt.Errorf("浏览器发送受保护请求: %w", err)
+		}
+		defer leaveDirect()
+	}
 	channel, err := client.openChannel(requestID)
 	if err != nil {
 		return nil, fmt.Errorf("浏览器发送受保护请求: %w", err)
@@ -201,14 +231,27 @@ func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, con
 	if headers.Get("Priority") == "u=0" {
 		activate = "keydown"
 	}
+	if activate != "" {
+		// 挂捕获阶段键盘监听并派发 Pause 键须与页面键盘输入（如 Ctrl+V）串行，避免吞掉并发按键
+		if err := worker.lockInputWithin(ctx, 5*time.Second); err != nil {
+			client.closeChannel(requestID)
+			return nil, fmt.Errorf("浏览器发送受保护请求: %w", err)
+		}
+	}
 	startCtx, cancelStart := context.WithTimeout(ctx, 5*time.Second)
 	_, err = client.callFunction(startCtx, contextID, protectedSend, page, requestID, rawURL, string(encodedHeaders), string(body), activate, bidiChannelArgument(requestID))
 	if err == nil && activate != "" {
 		_, err = client.command(startCtx, "input.performActions", map[string]any{"context": contextID, "actions": protectedSendKey})
 	}
 	cancelStart()
+	if activate != "" {
+		worker.unlockInput()
+	}
 	if err != nil {
 		return nil, worker.abandonProtectedRequest(ctx, contextID, page, requestID, fmt.Errorf("浏览器发送受保护请求: %w", err))
+	}
+	if onSent := ProtectedSent(ctx); onSent != nil {
+		onSent()
 	}
 	status, header, err := readResponseHead(ctx, channel)
 	if err != nil {
@@ -224,7 +267,6 @@ func (worker *Worker) sendProtected(ctx context.Context, client *bidiClient, con
 	}, nil
 }
 
-// readResponseHead 等待受保护请求通道上的状态码与响应头
 func readResponseHead(ctx context.Context, channel *bidiChannel) (int, http.Header, error) {
 	metadata, err := readProtectedMessage(ctx, channel)
 	if err == nil && metadata.Error != "" {
@@ -243,7 +285,6 @@ func readResponseHead(ctx context.Context, channel *bidiChannel) (int, http.Head
 	return metadata.Status, header, nil
 }
 
-// readProtectedMessage 等待受保护请求通道上的下一条控制消息
 func readProtectedMessage(ctx context.Context, channel *bidiChannel) (protectedMessage, error) {
 	value, err := channel.next(ctx)
 	if err != nil {
@@ -288,11 +329,52 @@ func (worker *Worker) SetCookies(ctx context.Context, encoded []byte) error {
 		return errors.New("Camoufox runtime 已关闭")
 	}
 	client := worker.client
+	useChrome := chromeSystemAccess(worker.options)
 	worker.mu.Unlock()
-	return client.installCookies(ctx, cookies)
+	return worker.applyCookies(ctx, client, useChrome, cookies)
 }
 
-// StorageCookies 导出当前固定指纹浏览器 Cookie，启动时写入的 Cookie 保持写入顺序，之后出现的 Cookie 排在其后
+// chromeReadCookiesExpression 经主窗口 Services.cookies.cookies 导出指定 userContextId 的全部 Cookie
+// 同时保留 CHIPS/dFPI 分区键
+const chromeReadCookiesExpression = `(() => {
+  const ucid = %d;
+  const sameSiteName = value => {
+    if (value === Ci.nsICookie.SAMESITE_LAX) return "Lax";
+    if (value === Ci.nsICookie.SAMESITE_STRICT) return "Strict";
+    if (value === Ci.nsICookie.SAMESITE_NONE) return "None";
+    return "";
+  };
+  const formatPartitionKey = raw => {
+    if (!raw || !raw.startsWith("(") || !raw.endsWith(")")) return "";
+    const parts = raw.slice(1, -1).split(",");
+    if (parts.length < 2 || !parts[0] || !parts[1]) return "";
+    if (parts.length === 2) return parts[0] + "://" + parts[1];
+    if (parts.length === 3 && /^\d+$/.test(parts[2])) return parts[0] + "://" + parts[1] + ":" + parts[2];
+    return raw;
+  };
+  const out = [];
+  for (const c of Services.cookies.cookies) {
+    if ((c.originAttributes?.userContextId || 0) !== ucid) continue;
+    if (!c.name || !c.host || !c.path) continue;
+    const item = {
+      name: c.name,
+      value: c.value,
+      domain: c.host,
+      path: c.path,
+      expires: c.isSession ? -1 : Math.round(c.expiry / 1000),
+      httpOnly: Boolean(c.isHttpOnly),
+      secure: Boolean(c.isSecure),
+    };
+    const ss = sameSiteName(c.sameSite);
+    if (ss) item.sameSite = ss;
+    const pk = formatPartitionKey(c.originAttributes?.partitionKey || "");
+    if (pk) item.partitionKey = pk;
+    out.push(item);
+  }
+  return JSON.stringify(out);
+})()`
+
+// StorageCookies 导出当前固定指纹浏览器 Cookie 并保留 CHIPS/dFPI 分区键，启动时写入的 Cookie 保持写入顺序，之后出现的 Cookie 排在其后
 func (worker *Worker) StorageCookies(ctx context.Context) ([]byte, error) {
 	worker.mu.Lock()
 	if worker.closed {
@@ -301,17 +383,41 @@ func (worker *Worker) StorageCookies(ctx context.Context) ([]byte, error) {
 	}
 	client := worker.client
 	order := worker.cookieOrder
+	useChrome := chromeSystemAccess(worker.options)
+	ucid := worker.userContextID
+	userContext := worker.userContext
 	worker.mu.Unlock()
-	result, err := client.command(ctx, "storage.getCookies", map[string]any{})
-	if err != nil {
-		return nil, fmt.Errorf("导出浏览器 Cookie: %w", err)
+	var cookies []storageCookie
+	if useChrome {
+		if res, err := worker.chromeEvaluate(ctx, fmt.Sprintf(chromeReadCookiesExpression, ucid)); err == nil {
+			if raw, ok := res["value"].(string); ok && raw != "" {
+				if err := json.Unmarshal([]byte(raw), &cookies); err != nil {
+					return nil, fmt.Errorf("解析浏览器 Cookie: %w", err)
+				}
+			}
+		} else {
+			useChrome = false
+		}
 	}
-	items, _ := result["cookies"].([]any)
-	cookies := make([]storageCookie, 0, len(items))
-	for _, raw := range items {
-		value, _ := raw.(map[string]any)
-		if cookie, ok := decodeStorageCookie(value); ok {
-			cookies = append(cookies, cookie)
+	if !useChrome {
+		partitionContext := userContext
+		if partitionContext == "" {
+			partitionContext = "default"
+		}
+		params := map[string]any{
+			"partition": map[string]any{"type": "storageKey", "userContext": partitionContext},
+		}
+		result, err := client.command(ctx, "storage.getCookies", params)
+		if err != nil {
+			return nil, fmt.Errorf("导出浏览器 Cookie: %w", err)
+		}
+		items, _ := result["cookies"].([]any)
+		cookies = make([]storageCookie, 0, len(items))
+		for _, raw := range items {
+			value, _ := raw.(map[string]any)
+			if cookie, ok := decodeStorageCookie(value); ok {
+				cookies = append(cookies, cookie)
+			}
 		}
 	}
 	rank := func(cookie storageCookie) int {
@@ -352,6 +458,7 @@ type protectedResponseBody struct {
 	call bool
 	tail []byte
 
+	// mu 保护 call、tail 与其后各字段
 	mu        sync.Mutex
 	buffer    []byte
 	consumed  int
@@ -449,7 +556,6 @@ func (worker *Worker) abandonProtectedRequest(ctx context.Context, contextID str
 	return errors.Join(err, worker.cancelProtectedRequest(contextID, page, requestID))
 }
 
-// cancelProtectedRequest 注销通道并在发出请求的标签页中中止受保护请求
 func (worker *Worker) cancelProtectedRequest(contextID string, page pageHandle, requestID string) error {
 	worker.client.closeChannel(requestID)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

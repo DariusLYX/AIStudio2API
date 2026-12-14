@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted } from 'vue'
+import { computed, onDeactivated, onUnmounted } from 'vue'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import UiSlider from '@/playground/ui/UiSlider.vue'
@@ -25,19 +25,18 @@ const statusText = computed(
     })[state.status],
 )
 
-// toggle 播放或暂停
 function toggle(): void {
   if (playing.value) void music.pause()
   else void music.play(props.model)
 }
 
-// setWeight 修改提示词权重
 function setWeight(index: number, value: number): void {
   state.prompts[index]!.weight = Math.round(value * 100) / 100
   music.promptsChanged()
 }
 
 if (state.prompts.length === 0) music.addPrompt()
+onDeactivated(() => music.stop())
 onUnmounted(() => music.stop())
 </script>
 
@@ -68,7 +67,7 @@ onUnmounted(() => music.stop())
           :placeholder="t('pg.realtimePromptPlaceholder')"
           :aria-label="t('pg.realtimePrompt')"
           @input="music.promptsChanged()"
-          @keydown.enter.prevent="toggle"
+          @keydown.enter.prevent="!$event.isComposing && toggle()"
         />
         <div v-tooltip.below="t('pg.promptWeightTip')" class="weight">
           <UiSlider

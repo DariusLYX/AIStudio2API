@@ -22,7 +22,6 @@ const emit = defineEmits<{ select: [model: Model]; agentModel: [id: string] }>()
 const { t } = useI18n()
 const { models } = useConsole()
 
-// choice 是本页面交给模型选择面板的处理：选中本页面的模型时以 select 事件交给页面，对话页另以 agentModel 事件接收 agent 所用的模型
 function choice(): ModelChoice {
   return {
     kind: props.kind,
@@ -115,7 +114,7 @@ const agentName = computed(() => {
   color: var(--color-v3-text);
   cursor: pointer;
   text-align: start;
-  transition: all 0.2s ease;
+  transition: box-shadow 0.2s ease;
 }
 
 .model-selector-card.side-by-side:hover {
@@ -133,7 +132,8 @@ const agentName = computed(() => {
   white-space: nowrap;
 }
 
-/* model-selector-trigger 为 agent 卡片中打开模型选择面板的名称与说明，agent-badge-row 为其下的所选模型：分隔线、标签与标记取官网 ms-model-selector */
+/* model-selector-trigger 为 agent 卡片中打开模型选择面板的区域，agent-badge-row 为其下的所选模型
+ * 分隔线、标签与标记取官网 ms-model-selector */
 .model-selector-trigger {
   display: block;
   width: 100%;

@@ -73,7 +73,11 @@
 ## 核心能力
 
 - **双通道**: 每个账户经 Playground 生成；Build 应用代理是旧通道，上游已对账户停用其生成（`PROXY_GENERATION_DISABLED`），默认关闭，可在 `UPSTREAM_CHANNELS` 中启用；启用后经 Build 发送的生成请求返回上游原因；免费账户的两个通道共用同一模型的每日请求次数
-- **Build 对话模型**: Build 对话面板可选的模型各提供一个 `<模型>-build`（如 `gemini-3.8-flash-build`，可在设置“运行与通道”中关闭），由 Build 写代码助手连同其系统提示词回复，支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）；每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接。⚠️ 这类模型的每次请求都带有 Build 写代码助手自带的系统提示词注入，回答风格、格式与身份会受其影响；用过 `-build` 模型的账户曾被 Google 成批限制使用 AI Studio
+- **Build 对话模型**: Build 对话面板可选的模型各提供一个 `<模型>-build`（如 `gemini-3.8-flash-build`，可在设置“运行与通道”中关闭），由 Build 写代码助手连同其系统提示词回复
+  - 支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）
+  - 每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接
+  - ⚠️ 这类模型的每次请求都带有 Build 写代码助手自带的系统提示词注入，回答风格、格式与身份会受其影响；用过 `-build` 模型的账户曾被谷歌批量风控
+  - 在设置“运行与通道”的“Build 对话专用账户”中选出几个账户后，`-build` 模型只用这些账户，其余模型不再使用它们，日常使用的账户与 `-build` 分开
 - **多账户高并发**: 识别 Free、Pro、Ultra 与 Plus 权益，按实时模型目录在账户间轮询或优先复用
 - **两种 WAA 后端**: 默认由服务进程内的 SpiderMonkey（Firefox 的 JavaScript 引擎）生成官方 proof，运行时不下载、不启动浏览器；设置 `WAA_BACKEND=camoufox` 后由 Camoufox 持有官方 WAA 生命周期
 - **四套 API 协议**: OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini GenerateContent；Responses 支持 `/v1/responses/compact` 与 `compaction`、`compaction_trigger` 输入项的上下文压缩，Anthropic Messages 支持 `context_management` 的工具结果与思考清理和阈值压缩
@@ -93,11 +97,11 @@
 - **智能模型切换**: 从 AI Studio 实时发现模型并按 `model` 字段路由；开启 `DISCOVER_HIDDEN_MODELS` 后，AI Studio 官网尚未公开的模型在确认账户能用后也会加入模型列表；在“模型目录”中可逐个选择模型是否在 API 中显示
 - **Google 工具**: 支持 Search、Image Search、URL Context、Code Execution 和 Maps
 - **Files 与 Transcribe**: 支持文件上传、查询、内容读取、删除和音频转录
-- **Live 与 Robotics**: 通过 WebSocket 支持文本、音频、JPEG、媒体结束、工具调用、恢复和中断
+- **Live 与 Robotics**: 通过 WebSocket 支持文本、音频、JPEG、媒体结束、工具调用、恢复和中断；Google Gen AI SDK 的 Live 客户端可直接连接
 - **反指纹检测**: 为每个账户固定 Firefox 指纹与出口，官方 WAA 在 SpiderMonkey 的 Firefox 页面环境或 Camoufox 页面中运行
 - **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计（用过多把 API key 时可按 key 拆分）、按模型与账户查看的号池额度和配置，界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
 - **桌面版**: Windows、macOS 与 Linux 桌面应用在窗口中显示管理页面，关闭窗口后在系统托盘继续运行
-- **在线更新**: 管理端“版本”页显示最新发行版本与更新说明，桌面版与 Linux、macOS 命令行版一键下载、校验并重启到新版本，Linux deb 安装时由系统弹出管理员认证；新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置
+- **在线更新**: 管理端“版本”页显示最新发行版本与更新说明，桌面版与 Linux、macOS 命令行版一键下载并重启到新版本（优先下载对应版本的二进制差分补丁，不匹配时改用高压缩整包，没有更新清单时使用传统发行包），Linux deb 安装时由系统弹出管理员认证；新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置
 - **模块化架构**: Go 负责协议、调度、API 与管理端，SpiderMonkey 或 Camoufox 负责 WAA 运行时，Camoufox 负责隔离登录
 
 ## 系统要求
@@ -141,7 +145,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v158.0.1-aistudio2api.2/spidermonkey-v158.0.1-aistudio2api.2-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -160,7 +164,7 @@ go build -o aistudio2api.exe ./cmd/aistudio2api
 
 - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
 - 下载中断或连续 30 秒收不到数据时，管理页面显示原因并可重试，重试从已下载的部分继续
-- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本
+- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
 
 ### 方式二：macOS 与 Linux 桌面版
 
@@ -213,7 +217,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v158.0.1-aistudio2api.2/spidermonkey-v158.0.1-aistudio2api.2-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -249,6 +253,9 @@ docker compose up -d
 - `PROXY` 与账户代理从容器内访问，代理运行在宿主机时填写宿主机的局域网地址，并允许代理接受局域网连接
 - 容器时区为 UTC，日志时间与用量页的按日统计取容器时区，在 `docker-compose.yml` 中加入 `environment: { TZ: <IANA 时区> }` 改用其他时区；新账户的语言与时区按出口 IP 的地理位置填写，也可在账户页单独设置
 - 修改 `data/.env` 后执行 `docker compose restart`；更新镜像执行 `docker compose pull && docker compose up -d`；在源码目录中执行 `docker compose up -d --build` 从源码构建
+- 仅使用默认的 SpiderMonkey 后端、不需要容器内浏览器登录与 Camoufox 后端时，可将 `docker-compose.yml` 中的镜像标签改为 `ghcr.io/mag1cfall/aistudio2api:slim`（或 `:<版本>-slim`）
+  - 精简镜像基于 Alpine、不含 GTK 与 Xvfb 运行库，镜像体积显著更小
+  - 从源码构建精简镜像执行 `docker build --target slim .`
 
 ## 快速开始
 
@@ -285,7 +292,7 @@ docker compose up -d
 设置的生效时机：
 
 - 绝大多数设置保存后对下一次请求立即生效（包括本地 API 密钥、管理登录、默认代理与代理池、上游通道、隐藏模型探测、超时、首字对冲、换号策略、请求改写与日志设置）；进行中的请求沿用开始时的设置，默认代理变更会在各账户在途请求结束后自动切换 Worker
-- 重启生成服务后生效：`WAA_BACKEND` 与 `AISTUDIO_AUTH_STATES`（生成服务运行时可在设置页直接点击重启生成服务）
+- 重启生成服务后生效：`WAA_BACKEND`、`CAMOUFOX_HEADED`、`CAMOUFOX_BROWSER_MODE` 与 `AISTUDIO_AUTH_STATES`（生成服务运行时可在设置页直接点击重启生成服务）
 - 重启管理进程后生效：`LISTEN_ADDR` 与 `PREVIEW_LISTEN_ADDR`
 - 下次启动程序时生效：`AUTO_START`
 
@@ -305,7 +312,7 @@ Windows 桌面版在命令行中运行以下命令时写作 `cmd /c start /wait 
 `aistudio2api setup`：导入账户。
 
 - 不带参数时扫描本机 Chrome 账户，`--email` 或 `--profile` 选择明确的 Chrome 账户
-- `--locale`、`--timezone` 指定账户的语言与时区，省略时按出口 IP 的地理位置填写
+- `--locale`、`--timezone` 指定账户的语言与时区，省略时按出口 IP 的地理位置填写；时区写 IANA 名称（如 `Asia/Shanghai`），无效时直接报错
 - 隔离登录：`aistudio2api setup --login`，需要图形界面；没有图形界面时启动服务，在管理页面的“浏览器登录”中登录
 - 文件导入：`aistudio2api setup --storage-state <file>`
 - Cookie 导入：`aistudio2api setup --cookie-file <file>`、`aistudio2api setup --cookie "<Cookie 请求头>"` 或 `aistudio2api setup --cdp <调试地址>`
@@ -430,6 +437,7 @@ agy
 | 视频 | `POST /v1/videos`、`GET /v1/videos`、`GET`/`DELETE /v1/videos/{id}`、`GET /v1/videos/{id}/content` |
 | Gemini 视频 | `POST /v1beta/models/{model}:predictLongRunning`、`GET /v1beta/operations/{id}` |
 | Live（含实时翻译、实时转录与实时音乐）/ Robotics | `GET /v1/live`、`GET /v1/robotics/stream` |
+| Gemini Live（Google Gen AI SDK） | `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`，`v1alpha` 与 `v1` 同样可用 |
 
 Gemini 的 `/v1beta` 路径在 `/v1` 下同样可用，Google Gen AI SDK 3.x 默认使用 `/v1`。`/v1/models` 与 `/v1/files` 的请求带 `x-goog-api-key` 请求头或 `key` 参数且不带 `Authorization` 时按 Gemini 格式返回，其余按 OpenAI 格式返回。
 
@@ -446,7 +454,7 @@ Gemini 的 `/v1beta` 路径在 `/v1` 下同样可用，Google Gen AI SDK 3.x 默
 
 - Gemini 附件与视频图片输入支持 `inlineData` / `inline_data`、`fileData` / `file_data`、`mimeType` / `mime_type` 和 `fileUri` / `file_uri`
 - 媒体 Base64 数据支持标准与 URL-safe 字母表、带填充与无填充形式，以及 `data:<MIME>;base64,` 前缀；OpenAI 助手历史中的 Markdown 图片同样支持 URL-safe Base64 和 CR/LF 换行
-- 内联 GIF 和视频表单上传的 GIF 按首帧静态图片转换为 PNG，保留逻辑画布、帧位置与透明背景；经 Files API 上传的 GIF 按首帧转换为白底 JPEG
+- 内联 GIF、视频表单上传和经 Files API 上传的 GIF 均取首帧、保持原尺寸画在白底上并编码为质量 92 的 JPEG
 
 ### TTS 语音生成
 
@@ -508,7 +516,7 @@ curl http://127.0.0.1:2048/v1beta/models/gemini-2.5-flash-preview-tts:generateCo
 - 可用语音由实时模型目录中的 `capability_options.voices` 返回
 - `gemini-3.8-flash-tts` 等带 `speech_metadata` 能力的模型同样接受上面的 `说话人: 台词` 写法，也可以为每个文本 part 设置 `speechMetadata.speaker` 与 `speechMetadata.style`，并用 `multiSpeakerVoiceConfig.mode` 选择 `VERBATIM` 或 `CONVERSATIONAL`
 - OpenAI `instructions` 在这些模型上作为语音风格
-- 自定义声音（Voice Design）：`POST /v1beta/voices` 以 `{"voice":{"type":"prompted","display_name":"Old Sailor","prompted":{"input":"<声音描述>"}}}` 创建，返回 `voice_...` ID 与试听音频，之后在任一协议的声音参数中填这个 ID；服务按描述挑选最接近的预置音色，生成时把描述作为风格提示。API 试用页的语音页「新建声音」提供同样的流程
+- 自定义声音（Voice Design）：`POST /v1beta/voices` 以 `{"voice":{"type":"prompted","display_name":"Old Sailor","prompted":{"input":"<声音描述>"}}}` 创建，返回 `voice_...` ID 与试听音频，之后在任一协议的声音参数中填这个 ID；服务按描述挑选最接近的预置音色，生成时把描述作为风格提示。API 试用页的语音页「新建声音」提供同样的流程，并提供改写描述、以已有声音为基础改编（Remix）与录音复刻（Voice Replication）
 
 ### 图片生成 (Nano Banana)
 
@@ -524,10 +532,11 @@ curl http://127.0.0.1:2048/v1/images/generations \
   }'
 ```
 
-- `size` 为输出图片的宽高，例如 `2560x1440`：服务按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放为该尺寸
-- `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成
-- `output_format` 取 `png`（默认）、`jpeg` 或 `webp`
-- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio` 与 `imageConfig.imageSize`
+- `size` 为输出图片的宽高，例如 `768x512` 或 `2560x1440`：支持自定义像素尺寸的模型在宽高均为 64 倍数（256–4096）且未被更高 `quality` 覆盖时直传该尺寸，其余情况按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放
+- `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成；两者都省略时按模型的默认分辨率生成（Nano Banana 3 为 2K）
+- `background` 取 `auto`、`opaque` 或 `transparent`，用于 Nano Banana 3 这类支持指定背景的模型；透明背景配合 `png` 或 `webp` 输出
+- `output_format` 取 `png`（默认）、`jpeg`、`webp`、`gif`（支持 `frame_count`、`frame_duration_ms` 合成多帧动图，省略 `size` 与 `quality` 时默认取 `1K`，仅返回单张图时输出单帧 GIF）或 `svg`（分层 SVG 矢量图），`complexity` 控制规划思考档位
+- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig`（`aspectRatio`、`imageSize`、`background`、`task`、`imageOutputOptions`）与 `responseFormat.image.mimeType`（`IMAGE_JPEG`、`IMAGE_PNG`）
 
 ### 视频生成
 
@@ -594,15 +603,19 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 | `gemini-3-pro-image` | Nano Banana Pro | 图片 | 131072 | 32768 |
 | `gemini-3.8-flash-tts` | Gemini 3.8 Flash TTS | 语音合成 | 8192 | 16384 |
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | 语音合成 | 8192 | 16384 |
+| `gemini-transcribe-1` | Gemini Transcribe 1 | 转录 | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | 转录 | 98304 | 32768 |
 | `lyria-3.5` | Lyria 3.5 | 音乐 | 1048576 | 65536 |
 | `lyria-3-pro-preview` | Lyria 3 Pro Preview | 音乐 | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | 实时对话 | 131072 | 65536 |
+| `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | 实时转录 | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | 实时翻译 | 16384 | 32768 |
 
-目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。Genie 4（`genie-4`）只对开通计费的 API key 开放，列在目录中、不含 `channels`。
+目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。只对付费 API key 开放的模型（如 Genie 4，`genie-4`）本服务调用不了，管理端模型目录标注“仅限付费 API key”，公开目录不列出。
 
-公开端点实现标准 `generateContent`、`countTokens`、`embedContent`、`batchEmbedContents`、`predictLongRunning` 和 `createDecision`（`/v1beta/decisions`）；`bidiGenerateContent` 与 `bidiGenerateMusic` 模型经 `/v1/live` 调用。`/v1/models` 与 `/v1beta/models` 原样汇总各账户实时上游目录；调度按目录明确提供的模型 ID、方法、能力字段和账户当前运行状态选择账户。
+公开端点实现标准 `generateContent`、`countTokens`、`embedContent`、`batchEmbedContents`、`predictLongRunning` 和 `createDecision`（`/v1beta/decisions`）；`bidiGenerateContent` 模型经 `/v1/live` 或标准 Live 端点调用，`bidiGenerateMusic` 模型经 `/v1/live` 调用。
+
+`/v1/models` 与 `/v1beta/models` 原样汇总各账户实时上游目录中本服务调用得了的模型；调度按目录明确提供的模型 ID、方法、能力字段和账户当前运行状态选择账户。
 
 - 启用账户的订阅都不满足的模型（如只对 Google AI Ultra 开放的模型）同样列在目录中、不含 `channels`，调用时返回 403 并写明所需订阅
 - 能力含 `output_continuation` 的模型（如 Gemini 4 Argon）与官网一样接受到 `input_token_limit` 的输出上限：未指定输出上限时取 `input_token_limit`，超过 32768 时分轮自动续写，各轮输出合并为一个响应
@@ -666,9 +679,9 @@ cp .env.example .env
 | `LISTEN_ADDR` | `127.0.0.1:2048` | 管理页面与 API 监听地址 |
 | `PREVIEW_LISTEN_ADDR` | `127.0.0.1:2050` | API 试用页 HTML 预览的监听地址，端口与 `LISTEN_ADDR` 不同 |
 | `PROXY_API_KEY` | 空 | 公开 API key |
-| `API_KEY_ACCOUNTS` | 空 | 各 key 可用的账户，每项写成 `key:账户\|账户`，未列出的 key 可用全部账户；也可在设置页按 key 勾选账户，保存后立即生效 |
+| `API_KEY_ACCOUNTS` | 空 | 各 key 可用的账户，每项写成 `key:账户\|账户`，未列出的 key 可用全部账户；也可在设置页按 key 勾选账户 |
 | `AUTO_START` | `false` | 管理程序启动后自动启动生成服务 |
-| `HIDE_DOCK_ICON` | `false` | macOS 桌面版只在菜单栏显示图标、不显示 Dock 图标，关闭窗口后服务继续运行；在设置页修改立即生效 |
+| `HIDE_DOCK_ICON` | `false` | macOS 桌面版只在菜单栏显示图标、不显示 Dock 图标，关闭窗口后服务继续运行 |
 | `REQUEST_BODY_LOG` | `false` | 保存公开 API 请求与响应正文，各截断到 64 KiB，保留最近 1000 条 |
 | `LOG_FILE` | `true` | 同时把服务日志写入 `runtime/logs/`，单文件 10 MB 轮转 |
 | `LOG_MAX_TOTAL_MB` | `500` | 日志目录总量上限，超出时删除最旧的文件，不小于 20 |
@@ -678,23 +691,25 @@ cp .env.example .env
 | `PROXY` | 空 | Chrome 导入、登录和账户默认使用的 HTTP、HTTPS 或 SOCKS5 代理，多个代理用逗号分隔组成代理池；留空时使用系统代理 |
 | `INIT_TIMEOUT` | `2m` | 单账户 WAA 初始化超时 |
 | `REQUEST_TIMEOUT` | `30m` | 上游连续没有数据的最长时间，从请求开始到首个数据同样计入；上游仍在输出的请求不受总时长限制 |
-| `WARM_WORKER_LIMIT` | `10`，Camoufox 后端 `5` | 常驻预热账户数 |
+| `WARM_WORKER_LIMIT` | `10`，Camoufox 后端 `5` | 常驻预热账户数，`0` 为不预热、在首个请求到达时按需启动 Worker |
 | `MAX_ACTIVE_WORKERS` | `20`，Camoufox 后端 `10` | 高峰期最多同时运行的 Worker 数 |
-| `WARM_STARTUP_CONCURRENCY` | `5` | 按需扩容时同时冷启动的 Camoufox Worker 数，预热逐个启动；`WAA_BACKEND=spidermonkey` 时不限制 |
+| `WARM_STARTUP_CONCURRENCY` | `5` | 预热与按需扩容时同时启动的 Camoufox Worker 数（预热本机准备并行，同一出口的页面导航逐个错开，不同出口并行）；`WAA_BACKEND=spidermonkey` 时不限制 |
 | `PER_ACCOUNT_CONCURRENCY` | `2` | 单账号同时执行的请求数 |
-| `ROUTING_STRATEGY` | `round-robin` | `round-robin` 轮询；`fill-first` 账号粘性优先 |
-| `ACCOUNT_ORDER` | 空 | `fill-first` 依次使用的账户，逗号分隔，未列出的账户排在后面并按 ID 排序；也可在设置页调整，保存后立即生效 |
+| `ROUTING_STRATEGY` | `round-robin` | `round-robin` 按最久未用在可用账户间轮询（不因附件固定账户）；`fill-first` 按顺序优先复用 |
+| `ACCOUNT_ORDER` | 空 | `fill-first` 依次使用的账户，逗号分隔，未列出的账户排在后面并按 ID 排序；也可在设置页调整 |
 | `MAX_ACCOUNT_SWITCHES` | `3` | 上游返回 403、5xx 等非额度错误时一个请求最多换几次账户重试，`0` 为不换号 |
-| `ACCOUNT_SWITCH_INTERVAL` | `off` | 同一请求内前一个账户失败后，下一个账户向 Google 发出请求（或启动冷备 Worker）前从上次失败起等待的最短秒数；`off` 为不等待，正整数为秒数 |
+| `ACCOUNT_SWITCH_INTERVAL` | `off` | 同一请求内前一个账户失败后，下一个账户向 Google 发出请求前从上次失败起等待的最短秒数；`off` 为不等待，正整数为秒数 |
 | `MAX_QUOTA_SWITCHES` | `off` | 同一请求内因额度用尽（429）切换账户的次数上限；`off` 为不限制，依次尝试全部账户，`0` 为不换号，正整数为最多换号次数，超出后返回最后一次 429 |
 | `UPSTREAM_CHANNELS` | `playground` | 生成请求使用的上游通道，`playground`、`build` 逗号分隔；`build` 为旧通道，上游已停用其生成 |
 | `MODEL_MAPPING` | 空 | 客户端模型名到目录模型的映射，每项写成 `别名:模型 ID`，逗号分隔多项 |
-| `MODEL_CHANNELS` | 空 | 限定模型只走一个通道，每项写成 `模型 ID:playground` 或 `模型 ID:build`；也可在“模型目录”的模型详情中选择，保存后立即生效 |
-| `MODEL_ACCOUNTS` | 空 | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型可用全部账户；也可在“模型目录”的模型详情中勾选，保存后立即生效 |
-| `HIDE_MODELS` | 空 | 不在 API 中显示的模型 ID，逗号分隔；这些模型不出现在 `/v1/models`，请求时返回模型已在设置中隐藏的错误；也可在“模型目录”中逐个切换，保存后立即生效 |
-| `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 GenerateContent 发送，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控；保存后立即生效 |
+| `MODEL_CHANNELS` | 空 | 限定模型只走一个通道，每项写成 `模型 ID:playground` 或 `模型 ID:build`；也可在“模型目录”的模型详情中选择 |
+| `MODEL_ACCOUNTS` | 空 | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型可用全部账户；也可在“模型目录”的模型详情中勾选 |
+| `HIDE_MODELS` | 空 | 不在 API 中显示的模型 ID，逗号分隔；这些模型不出现在 `/v1/models`，请求时返回模型已在设置中隐藏的错误；也可在“模型目录”中逐个切换 |
+| `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 GenerateContent 发送，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控 |
 | `BUILD_NATIVE_NONSTREAM` | `true` | 启用 Build 通道时非流式请求优先使用 Build 原生单次调用；不可用时回退流式并记录原因 |
-| `BUILD_CHAT_MODELS` | `true` | 提供 `-build` 对话模型；关闭时这些模型不出现在 `/v1/models`，请求时返回已在设置中关闭的错误；保存后立即生效 |
+| `BUILD_CHAT_MODELS` | `true` | 提供 `-build` 对话模型；关闭时这些模型不出现在 `/v1/models`，请求时返回已在设置中关闭的错误 |
+| `BUILD_CHAT_PROTOCOL` | `auto` | `-build` 对话模型使用的上游协议，取值 `auto`、`agency` 或 `legacy` |
+| `BUILD_CHAT_ACCOUNTS` | 空 | 专用于 `-build` 对话模型的账户，账户 ID 逗号分隔；`-build` 模型只用这些账户，其余模型不再使用它们；留空时全部账户共用 |
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200 并定时写出换行保持连接 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
@@ -704,14 +719,16 @@ cp .env.example .env
 | `GOOGLE_SEARCH` | `false` | 为 OpenAI、Anthropic、Gemini 与 Interactions 的生成请求启用 Google 搜索，包含普通型号与携带函数工具的请求 |
 | `CONTINUATION_REWRITE` | `true` | 以 assistant 消息结尾的请求在不支持原生续写的模型上改写为续写请求；关闭时所有模型原样发送，上游拒绝时返回其错误 |
 | `CONTINUATION_PROMPT` | 内置英文续写句 | 改写时与末尾 assistant 消息一起写入系统指令的提示词；设为空时末尾 assistant 消息改作 user 消息发送 |
-| `REPLY_TOOL` | `false` | 仅限角色扮演场景：声明内部 `final` 工具让模型一次性交付完整正文以减轻流式截断，思考照常实时输出；保存后立即生效 |
-| `THINKING_GUARD` | `false` | 角色扮演场景思考防拦截：引导模型在内部思考中保持简洁抽象、不复述敏感词，并将思考强度上限收敛到低档，降低思考阶段触发上游过滤截断的概率；保存后立即生效 |
-| `SILLYTAVERN_API_KEYS` | 空 | `REPLY_TOOL`、`THINKING_GUARD` 与 `USER_MESSAGE_REWRITE` 只作用于使用这些本地 API key 的请求，逗号分隔；为空时作用于全部请求，保存后立即生效 |
-| `USER_MESSAGE_REWRITE` | `off` | 发送前将用户消息中的中文改写为繁体中文或火星文（不改模型历史回答），并在系统指令中要求模型默认以简体中文回复；取值 `off`、`traditional` 或 `martian`，保存后立即生效 |
+| `REPLY_TOOL` | `false` | 仅限角色扮演场景：声明内部 `final` 工具让模型一次性交付完整正文以减轻流式截断，思考照常实时输出 |
+| `THINKING_GUARD` | `false` | 角色扮演场景思考防拦截，降低思考阶段触发上游过滤截断的概率 |
+| `SILLYTAVERN_API_KEYS` | 空 | `REPLY_TOOL`、`THINKING_GUARD` 与 `USER_MESSAGE_REWRITE` 只作用于使用这些本地 API key 的请求，逗号分隔；为空时作用于全部请求 |
+| `USER_MESSAGE_REWRITE` | `off` | 发送前将用户消息中的中文改写为繁体中文或火星文，取值 `off`、`traditional` 或 `martian` |
 | `FIRST_EVENT_HEDGE` | `off` | 原请求迟迟没有首字时用空闲账户发起一个备用请求，取值 `off`、`auto` 或等待秒数 |
 | `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | 发起备用请求的模型 ID，逗号分隔；备用请求同样计入账户额度 |
 | `FIRST_EVENT_TIMEOUT` | `off` | 单次尝试从取得账户起等待首个上游事件的最长时间，到时取消并换号，取值 `off` 或正整数秒 |
 | `WAA_BACKEND` | `spidermonkey` | WAA 运行的位置，`spidermonkey` 或 `camoufox` |
+| `CAMOUFOX_HEADED` | `false` | 仅 `WAA_BACKEND=camoufox` 时生效：`true` 以可见浏览器窗口启动 Worker，便于实时查看页面与排查问题；无图形界面（如无 `DISPLAY` 的 Linux 或 Docker）时记录原因并按无头运行 |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 `WAA_BACKEND=camoufox` 时生效：`isolated` 每个账户一个浏览器（默认）；`shared` 多个账户共用一个浏览器（3 个以上账户内存与启动更省，多个请求同时进行时响应更慢）；有头模式开启时按 `isolated` 运行 |
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式，`inline` 或 `url` |
 | `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
 
@@ -724,10 +741,13 @@ cp .env.example .env
 - `NONSTREAM_KEEPALIVE`：返回 200 后每 10 秒写出一个换行直到写出 JSON 正文，经 Cloudflare 等反向代理时连接不会因长时间无数据断开；此后才出现的错误以协议错误正文返回
 - `STRIP_THOUGHT_SIGNATURES`：函数调用带 `skip_thought_signature_validator`；之前各轮的思考内容不随签名发给模型，长对话的输入 token 较少
 - `GENERATE_CONTENT_ACCOUNTS`：Google 已把部分账户的 `gemini-4` 等模型迁到任务接口，官网对这些账户改发 `CreateInteraction` 后台任务，服务默认与官网一致；设置页“运行与通道”标出被迁移的账户，尚未被迁移的账户也可以预先选中
+- `BUILD_CHAT_PROTOCOL`：`auto` 与官网对该账户的做法一致，`agency` 固定为新协议，`legacy` 固定为旧协议，见 [Build 通道](docs/build.md)
 - `DISCOVER_HIDDEN_MODELS`：
   - 在同步账户模型目录时探测：启动、每 24 小时与账户页“刷新全部”
   - 确认账户能用的模型加入目录，可直接用于各协议请求并列在 `/v1/models` 中，“模型目录”页标为“官网隐藏”
   - 官网公开后改用官网的模型信息；关闭后立即从目录中移除，开启后在后台自动探测
+- `THINKING_GUARD`：引导模型在内部思考中保持简洁抽象、不复述敏感词，并把思考强度上限收敛到低档
+- `USER_MESSAGE_REWRITE`：不改模型历史回答，并在系统指令中要求模型默认以简体中文回复
 - `FIRST_EVENT_HEDGE`：
   - 备用请求优先用其他账户，没有时用原账户的空闲槽位；先出首字的一方继续，另一方取消
   - `auto` 按各模型与通道近 24 小时首字等待的 p95，请求少于 20 次的模型与通道不发起
@@ -743,7 +763,7 @@ cp .env.example .env
 
 服务启动时载入 `AISTUDIO_AUTH_STATES` 中的全部账户，容量由四项控制，在管理页面保存后立即作用于后续调度：
 
-- `WARM_WORKER_LIMIT`：常驻预热规模，调高时补足预热
+- `WARM_WORKER_LIMIT`：常驻预热规模，`0` 为按需启动，调高时补足预热
 - `MAX_ACTIVE_WORKERS`：峰值 Worker 上限，调低时关闭多出的空闲 Worker
 - `WARM_STARTUP_CONCURRENCY`：同时冷启动的 Camoufox Worker 数
 - `PER_ACCOUNT_CONCURRENCY`：单账户请求槽位
@@ -758,7 +778,7 @@ cp .env.example .env
 
 公开 API 使用独立的 `PROXY_API_KEY`。
 
-反向代理使用 HTTPS，并保留原始 `Host`、设置 `X-Forwarded-Proto: https`。管理页“服务配置”可调整登录开关及凭据，保存后立即生效（关闭登录仅限本机访问操作）。
+反向代理使用 HTTPS，并保留原始 `Host`、设置 `X-Forwarded-Proto: https`。管理页“服务配置”可调整登录开关及凭据，保存后立即生效（关闭登录仅限本机访问操作）。管理登录关闭时管理页面只接受本机直接访问，带 `X-Forwarded-For`、`X-Real-IP` 或 `Forwarded` 头的转发请求会被拒绝；不加这些头并把 `Host` 改写为本机地址的反向代理（nginx `proxy_pass` 的默认配置）与本机访问无法区分，这样部署时开启管理登录。
 
 API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来源，页面以当前访问的主机名加该端口打开预览：
 
@@ -828,6 +848,7 @@ API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来�
 - “刷新全部”立即读取全部启用账户的权益与模型目录，在服务端运行，关闭或刷新管理页后继续，重新打开时显示进度与排队的账户；后台每 24 小时也会读取一次；请求的模型不在目录中且距上次读取超过 10 分钟时，服务先读取一次再处理该请求
 - 从未读取成功的账户权益显示为未知，并显示最近一次失败原因；已有目录的账户读取失败时照常使用，账户行显示“目录同步失败”与原因
 - 读取报告 AI Studio 不支持当前出口地区时，已有目录的账户同样显示该原因
+- 生成请求报告出口地区不受支持时，该账户进入“地区不支持”冷却，请求换到其他账户
 
 服务受限（`restricted`）：
 
@@ -845,7 +866,8 @@ API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来�
 | `auth/<Google 邮箱>/account.json` | 账户邮箱、代理、语言、时区和启用状态 |
 | `auth/<Google 邮箱>/storage-state.json` | Google Cookie 与认证续签材料 |
 | `auth/<Google 邮箱>/runtime-state.json` | 权益等级、模型资格、冷却状态与资源所属账户 |
-| `auth/<Google 邮箱>/camoufox-cache/` | 该账户浏览器的网页缓存与启动缓存，服务停止时可删除 |
+| `auth/<Google 邮箱>/camoufox-cache/` | 该账户浏览器的网页缓存，服务停止时可删除 |
+| `auth/.camoufox-startup-cache/` | 各账户按 Camoufox 版本与语言共用的浏览器启动缓存，服务停止时可删除 |
 | `auth/.leases/<Google 邮箱>.lock` | 同一账户目录的跨进程占用锁 |
 | `[用户缓存]/AIStudio2API/runtime-leases/<Google 邮箱>.lock` | 当前电脑上该邮箱的 WAA Worker 占用锁 |
 
@@ -875,7 +897,7 @@ Go 负责编码、调度、流式解码与公开协议；`WAA_BACKEND=camoufox` 
 - **客户端管理历史**: Chat、Anthropic 和 Gemini 请求由客户端提交完整对话上下文
 - **AI Studio 历史**: API 请求不保存到官网历史
 - **Responses 会话**: `previous_response_id` 与 `previous_interaction_id` 共用最多 256 个响应节点，保存在 `runtime/states.db`，重启后仍可续接
-- **认证有效期**: Chrome 导入账户保留 OAuth 续签材料，续签在 Windows 上执行，Linux、macOS 与 Docker 中的 Chrome 导入账户失效后重新从 Windows 复制；其他账户失效时在账户页重新登录
+- **认证有效期**: Chrome 导入账户保留 OAuth 续签材料，续签在 Windows 上执行，Linux、macOS 与 Docker 中的 Chrome 导入账户失效后重新从 Windows 复制；带 `__Secure-1PSIDTS` 而不带设备绑定的 Cookie 导入账户在 SpiderMonkey 后端下由服务定时轮换会话，浏览器登录与非设备绑定的 Cookie 导入账户失效时服务自动尝试恢复；带设备绑定的 Cookie 副本约 2 小时内失效；无法恢复时在账户页重新登录
 
 ## 贡献
 

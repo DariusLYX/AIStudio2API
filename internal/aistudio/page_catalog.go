@@ -3,19 +3,22 @@ package aistudio
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
-// PageCatalogProvider 返回账户会话页面载入时目录 RPC 的响应：reload 为 false 时取最近一次载入，账户没有载入过页面时先载入；reload 为 true 时重新载入页面
+// PageCatalogProvider 返回账户会话页面载入时的目录 RPC 响应
+// reload 为 false 时复用最近一次载入结果（未载入过时先载入），为 true 时重新载入页面
 type PageCatalogProvider interface {
 	PageCatalog(ctx context.Context, accountID string, reload bool) (camoufoxnative.PageCatalog, error)
 }
 
-// loadPageCatalog 以账户会话页面载入时的响应更新条款状态、权益与模型目录
 func (c *Client) loadPageCatalog(ctx context.Context, accountID string, reload bool) (BenefitTier, []Model, error) {
 	page, err := c.pages.PageCatalog(ctx, accountID, reload)
 	if err != nil {
@@ -24,7 +27,8 @@ func (c *Client) loadPageCatalog(ctx context.Context, accountID string, reload b
 	return c.ApplyPageCatalog(ctx, accountID, page)
 }
 
-// ApplyPageCatalog 以账户会话页面载入时的响应更新条款状态、权益与模型目录，账户尚未同意条款时按官网条款对话框发送 AcceptTerms，本进程同意过的账户不再发送
+// ApplyPageCatalog 以会话页面载入的目录响应更新条款状态、权益与模型目录
+// 账户未同意条款时发送 AcceptTerms（进程内去重），条款协议见 docs/protocol.md「条款同意」
 func (c *Client) ApplyPageCatalog(ctx context.Context, accountID string, page camoufoxnative.PageCatalog) (BenefitTier, []Model, error) {
 	if page.Logging == nil || page.Tier == nil || page.Models == nil {
 		return BenefitTierFree, nil, errors.New("会话页面载入没有取得 GetLoggingContext、GetAiStudioBenefitTier 与 ListModels 的响应")
@@ -36,17 +40,60 @@ func (c *Client) ApplyPageCatalog(ctx context.Context, accountID string, page ca
 	if err != nil {
 		return BenefitTierFree, nil, err
 	}
-	catalog, err := parseModelCatalog(bytes.NewReader(page.Models))
+	raw, err := io.ReadAll(newSparseJSONReader(bytes.NewReader(page.Models)))
+	if err != nil {
+		return BenefitTierFree, nil, fmt.Errorf("读取 ListModels: %w", err)
+	}
+	if source := withInteractionModels(raw, page.InteractionModels, page.InteractionBackground); source != nil {
+		raw = source
+	}
+	catalog, err := parseModelCatalogBytes(raw, true)
 	if err != nil {
 		return BenefitTierFree, nil, err
 	}
 	catalog.bundle = page.Bundle
+	catalog.defaultModel = strings.TrimPrefix(strings.TrimSpace(page.DefaultModel), "models/")
 	c.setBenefitTier(accountID, tier)
 	c.setModelCatalog(accountID, catalog)
-	return tier, cloneModels(catalog.models), nil
+	c.assistants.setBuildAgencyFlag(accountID, page.BuildAgency)
+	return tier, catalog.models, nil
 }
 
-// acceptTerms 按页面载入时的 GetLoggingContext 响应在账户尚未同意条款时发送 AcceptTerms，并记下账户已同意
+// withInteractionModels 为 ListModels 中缺 field 79（0-based 78）且在 names 内的模型补 InteractionConfig
+// 补齐形态为 [null,null,background,2]（kind=2，background 为后台任务标志）；无改动时返回 nil
+func withInteractionModels(listModels []byte, names []string, background bool) []byte {
+	var root, rows []json.RawMessage
+	if len(names) == 0 || json.Unmarshal(listModels, &root) != nil || len(root) == 0 || json.Unmarshal(root[0], &rows) != nil {
+		return nil
+	}
+	config := json.RawMessage(fmt.Sprintf("[null,null,%t,2]", background))
+	changed := false
+	for index, raw := range rows {
+		var row []json.RawMessage
+		var name string
+		if json.Unmarshal(raw, &row) != nil || len(row) == 0 || json.Unmarshal(row[0], &name) != nil ||
+			!slices.ContainsFunc(names, func(listed string) bool { return strings.TrimSpace(listed) == name }) {
+			continue
+		}
+		if len(row) > 78 && !isJSONNull(row[78]) {
+			continue
+		}
+		for len(row) <= 78 {
+			row = append(row, json.RawMessage("null"))
+		}
+		row[78] = config
+		rows[index], _ = json.Marshal(row)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	root[0], _ = json.Marshal(rows)
+	source, _ := json.Marshal(root)
+	return source
+}
+
+// acceptTerms 按 GetLoggingContext 响应在未同意条款时发送 AcceptTerms，并在 termsAccepted（受 termsMu 保护）中记下
 func (c *Client) acceptTerms(ctx context.Context, accountID string, logging []byte) error {
 	c.termsMu.Lock()
 	_, accepted := c.termsAccepted[accountID]

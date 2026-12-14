@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
+import { clearSearchOnEscape } from '@/keyboard'
 import type { UsageRecord } from '@/types'
 import UiIcon from '../UiIcon.vue'
 import UiSelect from '../UiSelect.vue'
@@ -74,13 +75,10 @@ const visible = ref<Column[]>(
     (value) => Array.isArray(value) && value.every((item) => allColumns.includes(item as Column)),
   ),
 )
-// columns 是可选的列，API key 列只在提供时出现
 const columns = computed(() => allColumns.filter((item) => item !== 'api_key' || props.apiKeys))
-// shownColumns 是表格中显示的列
 const shownColumns = computed(() => columns.value.filter((item) => visible.value.includes(item)))
 // dense 表示显示 API key 列，此时完成时间以外的列收窄内边距、耗时列收窄，宽度让给模型与账户列
 const dense = computed(() => shownColumns.value.includes('api_key'))
-// cellX 是完成时间以外各列的左右内边距
 const cellX = computed(() => (dense.value ? 'px-2.5' : 'px-4'))
 // latencyBox 是耗时列文字行与条形的宽度，收窄时文字行至少 6rem、随耗时文字加宽，条形与文字行同宽
 const latencyBox = computed(() =>
@@ -100,15 +98,20 @@ const cursors = ref<(string | undefined)[]>([undefined])
 const page = ref(0)
 const nextCursor = ref<string | undefined>()
 const state = ref<'loading' | 'ready' | 'error'>('loading')
+const loading = ref(false)
 const error = ref('')
 const selected = ref<UsageRecord | null>(null)
 const searchText = ref(props.search)
 let controller: AbortController | undefined
 let searchTimer: number | undefined
+// lastTarget 记录最近一次发起的翻页或筛选目标，失败重试时按同一目标重新请求
+let lastTarget: { page: number; cursors: (string | undefined)[] } = {
+  page: 0,
+  cursors: [undefined],
+}
 
 const filtered = computed(() => props.status !== '' || props.search !== '')
 
-// parameters 在调用时解析时间范围并组合筛选、状态码、关键字与分页参数，范围无效时返回 null
 function parameters(cursor?: string): URLSearchParams | null {
   const query = props.baseQuery()
   if (query === null) return null
@@ -118,18 +121,26 @@ function parameters(cursor?: string): URLSearchParams | null {
   return query
 }
 
-// load 读取当前页，较早发出的请求被取消
-async function load(): Promise<void> {
+// load 读取指定页，请求返回后再更新页码与游标历史；较早发出的请求被取消
+async function load(targetPage = page.value, targetCursors = cursors.value): Promise<void> {
   controller?.abort()
   const current = new AbortController()
   controller = current
-  state.value = items.value.length === 0 ? 'loading' : state.value
+  lastTarget = { page: targetPage, cursors: targetCursors }
+  loading.value = true
+  if (items.value.length === 0) state.value = 'loading'
   error.value = ''
-  const query = parameters(cursors.value[page.value])
-  if (query === null) return
+  const query = parameters(targetCursors[targetPage])
+  if (query === null) {
+    loading.value = false
+    return
+  }
   query.set('limit', String(pageSize.value))
   try {
     const result = await api.usageRecords(query, current.signal)
+    if (current.signal.aborted) return
+    cursors.value = targetCursors
+    page.value = targetPage
     items.value = result.items
     nextCursor.value = result.next_cursor
     state.value = 'ready'
@@ -137,21 +148,24 @@ async function load(): Promise<void> {
     if (current.signal.aborted) return
     error.value = errorText(reason)
     state.value = 'error'
+  } finally {
+    if (controller === current) loading.value = false
   }
 }
 
-// restart 回到第一页重新读取
 function restart(): void {
-  cursors.value = [undefined]
-  page.value = 0
-  void load()
+  void load(0, [undefined])
 }
 
-// move 前后翻页，向后翻页时记录下一页的位置
+// move 前后翻页，请求期间忽略重复点击，返回后再更新页码与游标
 function move(step: 1 | -1): void {
-  if (step === 1) cursors.value = [...cursors.value.slice(0, page.value + 1), nextCursor.value]
-  page.value += step
-  void load()
+  if (loading.value) return
+  const targetPage = page.value + step
+  if (targetPage < 0) return
+  if (step === 1 && nextCursor.value === undefined) return
+  const targetCursors =
+    step === 1 ? [...cursors.value.slice(0, page.value + 1), nextCursor.value] : cursors.value
+  void load(targetPage, targetCursors)
 }
 
 watch(() => [props.scope, props.status, props.search, pageSize.value], restart, { immediate: true })
@@ -174,7 +188,6 @@ onUnmounted(() => {
   window.clearTimeout(searchTimer)
 })
 
-// download 按当前范围与筛选下载 CSV
 function download(): void {
   const query = parameters()
   if (query === null) return
@@ -184,14 +197,13 @@ function download(): void {
   link.click()
 }
 
-// toggleColumn 切换一列的显示
+// toggleColumn 切换列显示并保持 allColumns 的列顺序
 function toggleColumn(column: Column, checked: boolean): void {
   visible.value = checked
     ? allColumns.filter((item) => item === column || visible.value.includes(item))
     : visible.value.filter((item) => item !== column)
 }
 
-// stateClass 返回结果徽标的色调
 function stateClass(record: UsageRecord): string {
   if (record.state === 'failed') return 'bg-red-500/15 text-red-300'
   if (record.state === 'cancelled') return 'bg-gray-500/15 text-gray-300'
@@ -200,7 +212,7 @@ function stateClass(record: UsageRecord): string {
   return 'bg-yellow-500/15 text-yellow-300'
 }
 
-// latencyWidth 把耗时映射到 0 到 100 的条形宽度，3 分钟为满格
+// latencyWidth 把耗时映射到 [4, 100] 的条形百分比宽度，3 分钟满格，下限 4% 保证极短请求仍可见
 function latencyWidth(milliseconds: number): number {
   return Math.min(100, Math.max(4, (milliseconds / 180_000) * 100))
 }
@@ -234,6 +246,11 @@ function latencyWidth(milliseconds: number): number {
           type="search"
           :placeholder="t('usage.recordsSearch')"
           class="w-full rounded-md border border-line bg-canvas py-1.5 pr-2 pl-7 text-xs text-white focus:border-blue-500 focus:outline-none @md:w-80"
+          @keydown.esc="
+            clearSearchOnEscape($event, () => {
+              searchText = ''
+            })
+          "
         />
       </label>
       <UiSelect
@@ -243,7 +260,9 @@ function latencyWidth(milliseconds: number): number {
         @update:model-value="emit('update:status', String($event))"
       >
         <option value="">{{ t('usage.recordsAllStatus') }}</option>
-        <option v-for="code in statusOptions" :key="code" :value="code">{{ code }}</option>
+        <option v-for="code in statusOptions" :key="code" :value="code">
+          {{ code }}
+        </option>
       </UiSelect>
       <PopoverRoot>
         <PopoverTrigger
@@ -298,7 +317,7 @@ function latencyWidth(milliseconds: number): number {
       <button
         type="button"
         class="rounded-md border border-red-500/40 px-3 py-1 text-xs hover:bg-red-500/10"
-        @click="load"
+        @click="load(lastTarget.page, lastTarget.cursors)"
       >
         {{ t('usage.retry') }}
       </button>
@@ -339,7 +358,11 @@ function latencyWidth(milliseconds: number): number {
               </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody
+            class="transition-opacity duration-150"
+            :class="{ 'opacity-50': loading }"
+            :aria-busy="loading"
+          >
             <tr
               v-for="record in items"
               :key="record.id"
@@ -446,7 +469,11 @@ function latencyWidth(milliseconds: number): number {
           </tbody>
         </table>
       </div>
-      <ul class="divide-y divide-line/60 @min-[56rem]:hidden">
+      <ul
+        class="divide-y divide-line/60 transition-opacity duration-150 @min-[56rem]:hidden"
+        :class="{ 'opacity-50': loading }"
+        :aria-busy="loading"
+      >
         <li v-for="record in items" :key="record.id">
           <button
             type="button"
@@ -501,7 +528,7 @@ function latencyWidth(milliseconds: number): number {
         <button
           type="button"
           class="flex items-center gap-1 rounded-md border border-line px-2 py-1 hover:bg-raised disabled:opacity-40"
-          :disabled="page === 0"
+          :disabled="loading || page === 0"
           @click="move(-1)"
         >
           <UiIcon name="chevronLeft" :size="12" />{{ t('usage.previousPage') }}
@@ -509,7 +536,7 @@ function latencyWidth(milliseconds: number): number {
         <button
           type="button"
           class="flex items-center gap-1 rounded-md border border-line px-2 py-1 hover:bg-raised disabled:opacity-40"
-          :disabled="nextCursor === undefined"
+          :disabled="loading || nextCursor === undefined"
           @click="move(1)"
         >
           {{ t('usage.nextPage') }}<UiIcon name="chevronRight" :size="12" />

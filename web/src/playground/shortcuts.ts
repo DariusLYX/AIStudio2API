@@ -1,13 +1,11 @@
 import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
+import { editable } from '@/keyboard'
 import { useMediaQuery } from './media-query'
 
-// editable 判断键盘事件目标是否为可输入元素
-export function editable(target: EventTarget | null): boolean {
-  const element = target as HTMLElement
-  return element.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)
-}
+export { editable }
 
-// useRunSettingsPanel 与官网一致：960 px 以下运行设置为右侧滑出面板，Ctrl+Shift+S 切换面板，/ 由 focusInput 聚焦页面主输入框并返回是否已聚焦，其余按键交给 onKey；页面显示期间监听按键
+// useRunSettingsPanel 与官网一致：960 px 以下运行设置为右侧滑出面板，页面显示期间监听全局快捷键
+// Ctrl+Shift+S 切换面板，/ 调用 focusInput 聚焦主输入框并返回是否成功，其余按键交由 onKey 处理
 export function useRunSettingsPanel(
   focusInput: () => boolean,
   onKey?: (event: KeyboardEvent) => void,
@@ -18,9 +16,8 @@ export function useRunSettingsPanel(
     settingsOpen.value = !value
   })
 
-  // onKeydown 处理运行设置面板与主输入框的快捷键，对话框打开时不处理
   function onKeydown(event: KeyboardEvent): void {
-    if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return
+    if (event.defaultPrevented || event.repeat || document.querySelector('[role="dialog"]')) return
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 's') {
       event.preventDefault()
       settingsOpen.value = !settingsOpen.value

@@ -60,22 +60,18 @@ const open = ref(false)
 const now = ref(new Date())
 const timeEdited = ref(false)
 
-// toCalendarDate 把浏览器本地 Date 转为日历日期对象
 function toCalendarDate(date: Date): CalendarDate {
   return new CalendarDate(date.getFullYear(), date.getMonth() + 1, date.getDate())
 }
 
-// toTime 把浏览器本地 Date 转为精确到分钟的时间对象
 function toTime(date: Date): Time {
   return new Time(date.getHours(), date.getMinutes())
 }
 
-// combineLocal 把日历日期与时间组合为浏览器本地 Date
 function combineLocal(date: DateValue, time: TimeValue): Date {
   return new Date(date.year, date.month - 1, date.day, time.hour, time.minute)
 }
 
-// formatIsoDate 把日历日期格式化为 YYYY-MM-DD
 function formatIsoDate(date: DateValue): string {
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${date.year}-${pad(date.month)}-${pad(date.day)}`
@@ -92,13 +88,11 @@ const summary = computed(() =>
     : `${dateTime(props.resolved.from)} – ${dateTime(props.resolved.to)}`,
 )
 
-// localClock 把时刻格式化为浏览器本地的 24 小时制“时:分”
 function localClock(date: Date): string {
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-// quotaStart 是当前配额日（最近一次太平洋时间零点）对应的本地起始时刻
 const quotaStart = computed(() =>
   localClock(
     props.range === 'quotaDay' && props.resolved !== null
@@ -109,7 +103,6 @@ const quotaStart = computed(() =>
   ),
 )
 
-// presetLabel 返回时间范围选项的显示文字，配额日带上本地起始时间
 function presetLabel(preset: RangePreset): string {
   if (preset === 'quotaDay') return t('usage.range.quotaDay').replace('{time}', quotaStart.value)
   return t(`usage.range.${preset}`)
@@ -120,13 +113,20 @@ const weekdayFormat = computed<'narrow' | 'short'>(() =>
   locale.value.startsWith('zh') ? 'narrow' : 'short',
 )
 
+const presetGroups = [
+  { label: 'usage.rangeRecent' as const, items: relativePresets },
+  { label: 'usage.rangeCalendar' as const, items: calendarPresets },
+]
+
 // retentionFloor 是按分钟对齐的 90 天保留起点，与近 90 天预设保持一致
 const retentionFloor = computed(() => Math.floor(now.value.getTime() / 60_000) * 60_000 - retention)
-const retentionDay = computed(() => toCalendarDate(new Date(retentionFloor.value)))
+const retentionDayNum = computed(() => {
+  const d = new Date(retentionFloor.value)
+  return d.getFullYear() * 10_000 + (d.getMonth() + 1) * 100 + d.getDate()
+})
 
-// isBeforeRetentionDay 判断日历日期是否早于 90 天记录保留期所在日期
 function isBeforeRetentionDay(day: DateValue): boolean {
-  return day.compare(retentionDay.value) < 0
+  return day.year * 10_000 + day.month * 100 + day.day < retentionDayNum.value
 }
 
 const selectingEnd = computed(
@@ -154,7 +154,6 @@ const customError = computed(() => {
 
 const canApply = computed(() => draftRange.value !== null && customError.value === '')
 
-// prepare 打开浮层时用当前范围初始化日历与起止时间
 function prepare(value: boolean): void {
   open.value = value
   if (!value) return
@@ -191,24 +190,20 @@ function updateDates(value: DateRange): void {
   }
 }
 
-// updateStartTime 更新开始时间并标记时间已手动编辑
 function updateStartTime(value: TimeValue | undefined): void {
   timeEdited.value = true
   startTime.value = value ?? null
 }
 
-// updateEndTime 更新结束时间并标记时间已手动编辑
 function updateEndTime(value: TimeValue | undefined): void {
   timeEdited.value = true
   endTime.value = value ?? null
 }
 
-// focusMonth 把日历视图跳转到指定日期所在月份
 function focusMonth(date: DateValue): void {
   calendarMonth.value = date.copy()
 }
 
-// dayClasses 返回日历单日按钮在选区、悬停预览、今日与保留期外的样式类
 function dayClasses(day: DateValue, state: DaySlotState): string[] {
   const classes: string[] = []
   const endpoint = state.selectionStart || state.selectionEnd
@@ -262,13 +257,11 @@ function dayClasses(day: DateValue, state: DaySlotState): string[] {
   return classes
 }
 
-// choose 应用快捷范围并关闭浮层
 function choose(range: RangePreset): void {
   emit('apply', range, '', '')
   open.value = false
 }
 
-// applyCustom 应用校验通过的自定义范围
 function applyCustom(): void {
   const draft = draftRange.value
   if (draft === null || customError.value !== '') return
@@ -301,13 +294,7 @@ function applyCustom(): void {
       >
         <div class="grid gap-4 sm:grid-cols-[1fr_1.1fr]">
           <div class="space-y-3">
-            <section
-              v-for="group in [
-                { label: 'usage.rangeRecent' as const, items: relativePresets },
-                { label: 'usage.rangeCalendar' as const, items: calendarPresets },
-              ]"
-              :key="group.label"
-            >
+            <section v-for="group in presetGroups" :key="group.label">
               <h4 class="mb-1.5 text-xs font-medium tracking-wide text-gray-500 uppercase">
                 {{ t(group.label) }}
               </h4>

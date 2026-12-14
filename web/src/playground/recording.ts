@@ -1,10 +1,9 @@
 import { onDeactivated, onUnmounted, ref } from 'vue'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
-import { apiKey, failureText } from './request'
+import { apiKey, errorMessage, failureText } from './request'
 import { audioInput } from './shell/preferences'
 
-// useAudioRecording 管理麦克风录音与转写，录音结果交给组件处理
 export function useAudioRecording(onAudio: (audio: Blob) => void | Promise<void>) {
   const { t } = useI18n()
   const { showNotice } = useConsole()
@@ -13,7 +12,6 @@ export function useAudioRecording(onAudio: (audio: Blob) => void | Promise<void>
   const transcribing = ref(false)
   let recorder: MediaRecorder | undefined
 
-  // start 打开所选麦克风并开始收集录音
   async function start(): Promise<boolean> {
     opening.value = true
     let stream: MediaStream
@@ -38,12 +36,10 @@ export function useAudioRecording(onAudio: (audio: Blob) => void | Promise<void>
     return true
   }
 
-  // stop 停止录音并交付音频
   function stop(): void {
     recorder?.stop()
   }
 
-  // transcribe 上传录音并返回去除首尾空白的转写正文
   async function transcribe(audio: Blob): Promise<string> {
     transcribing.value = true
     try {
@@ -57,8 +53,9 @@ export function useAudioRecording(onAudio: (audio: Blob) => void | Promise<void>
         headers,
         body: form,
       })
+      if (!response.ok) throw new Error(await errorMessage(response))
       const value = (await response.json()) as { text?: string; error?: { message?: string } }
-      if (!response.ok) throw new Error(value.error?.message ?? response.statusText)
+      if (value.error?.message) throw new Error(value.error.message)
       return value.text?.trim() ?? ''
     } catch (error) {
       showNotice(failureText(error, t('pg.transcribeUnreachable')), 'error')

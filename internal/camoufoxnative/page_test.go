@@ -2,7 +2,6 @@ package camoufoxnative
 
 import (
 	"encoding/json"
-	"math"
 	"testing"
 )
 
@@ -105,44 +104,6 @@ func TestGeneratePrompt(t *testing.T) {
 	}
 }
 
-// TestHumanPointerMoves 验证多段二次贝塞尔弧线轨迹、总时长守恒与自然加减速速度比（无中间段瞬移突刺）
-func TestHumanPointerMoves(t *testing.T) {
-	fromX, fromY := 100, 120
-	toX, toY := 620, 480
-	moves := humanPointerMoves(fromX, fromY, toX, toY, 180)
-	if len(moves) < 5 || len(moves) > 7 {
-		t.Fatalf("期望 5~7 段移动轨迹，实际为 %d 段", len(moves))
-	}
-	total := 0
-	prevX, prevY := fromX, fromY
-	minSpeed, maxSpeed := math.MaxFloat64, 0.0
-	for index, move := range moves {
-		dur, ok := move["duration"].(int)
-		if !ok || dur < 10 {
-			t.Fatalf("第 %d 段 duration 无效: %v", index, move["duration"])
-		}
-		x, y := move["x"].(int), move["y"].(int)
-		segDist := math.Hypot(float64(x-prevX), float64(y-prevY))
-		speed := segDist / float64(dur)
-		minSpeed = min(minSpeed, speed)
-		maxSpeed = max(maxSpeed, speed)
-		prevX, prevY = x, y
-		total += dur
-	}
-	if total != 180 {
-		t.Fatalf("轨迹总耗时 = %d, want 180", total)
-	}
-	avgSpeed := math.Hypot(float64(toX-fromX), float64(toY-fromY)) / float64(total)
-	if maxSpeed > avgSpeed*2.8 {
-		t.Fatalf("轨迹出现中间段瞬移突刺: maxSpeed=%.2f, avgSpeed=%.2f, ratio=%.2f", maxSpeed, avgSpeed, maxSpeed/avgSpeed)
-	}
-	_ = minSpeed
-	last := moves[len(moves)-1]
-	if last["x"] != toX || last["y"] != toY {
-		t.Fatalf("终点坐标 = (%v, %v), want (%d, %d)", last["x"], last["y"], toX, toY)
-	}
-}
-
 // TestNextTabActionModelSwitch 验证同文切换模型时不误判为原地 Rerun，而是新开对话
 func TestNextTabActionModelSwitch(t *testing.T) {
 	turn1User := json.RawMessage(`[[[null,"你好"]],"user"]`)
@@ -172,9 +133,9 @@ func TestSelectTabInPoolAndFunctionTabDirty(t *testing.T) {
 	turn2UserFnRes := json.RawMessage(`[[[null,null,null,null,null,null,null,null,null,null,null,["get_weather",{"temp":22}]]],"user"]`)
 	curr := []json.RawMessage{turn1User, turn1ModelFn, turn2UserFnRes}
 
-	dirtyTab := &chatTab{contextID: "tab-dirty", model: "models/gemini-4-carbon", contents: []json.RawMessage{turn1User}, dirty: true}
+	dirtyTab := &chatTab{contextID: "tab-dirty", model: "models/gemini-4-carbon", chatModel: "models/gemini-4-carbon", contents: []json.RawMessage{turn1User}, dirty: true}
 	emptyTab := &chatTab{contextID: "tab-empty"}
-	matchedTab := &chatTab{contextID: "tab-matched", model: "models/gemini-4-carbon", contents: []json.RawMessage{turn1User}}
+	matchedTab := &chatTab{contextID: "tab-matched", model: "models/gemini-4-carbon", chatModel: "models/gemini-4-carbon", contents: []json.RawMessage{turn1User}}
 
 	// 1. 同时存在 dirty、empty、matched 时，优先命中 matched
 	if got := selectTabInPool([]*chatTab{dirtyTab, emptyTab, matchedTab}, "models/gemini-4-carbon", curr); got != matchedTab {

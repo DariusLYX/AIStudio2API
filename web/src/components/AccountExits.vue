@@ -70,18 +70,18 @@ const groups = computed(() => {
     )
 })
 
-// summaryParts 是出口总数与共用、查询失败的出口数，tone 是该段文字的颜色
 const summaryParts = computed(() => {
   if (groups.value.length === 0) return []
   const shared = groups.value.filter((group) => !group.error && group.accounts > 1).length
   const failed = groups.value.filter((group) => group.error).length
-  const parts = [
+  const parts: { text: string; tone: string; help?: string }[] = [
     { text: t('accounts.exitsTotal').replace('{count}', String(groups.value.length)), tone: '' },
   ]
   if (shared > 0)
     parts.push({
       text: t('accounts.exitsShared').replace('{count}', String(shared)),
       tone: 'text-yellow-300',
+      help: t('accounts.exitsSharedHelp'),
     })
   if (failed > 0)
     parts.push({
@@ -94,9 +94,7 @@ const summaryParts = computed(() => {
 const summary = computed(() => summaryParts.value.map((part) => part.text).join(' · '))
 
 const list = useTemplateRef<HTMLElement>('list')
-// expanded 表示全部标签显示在限高的面板中
 const expanded = ref(false)
-// hidden 是收起时一行放不下的标签数，排在最后的这些标签不显示
 const hidden = ref(0)
 
 // measure 统计收起时一行放不下的标签数：第一个标签之后换到第一行以外或在第一行被截断的标签及其后的标签
@@ -126,7 +124,6 @@ function toggleFromRow(event: MouseEvent): void {
   if (expanded.value && list.value!.contains(event.target as Node)) return
   expanded.value = !expanded.value
 }
-// proxyText 返回出口所用代理的显示文字
 function proxyText(proxies: string[]): string {
   return proxies.map((proxy) => (proxy ? maskedProxy(proxy) : t('accounts.direct'))).join(', ')
 }
@@ -147,18 +144,27 @@ function proxyText(proxies: string[]): string {
     <span v-else v-tooltip.overflow="summary" class="truncate text-gray-500 tabular-nums">
       <template v-for="(part, index) in summaryParts" :key="part.text"
         ><template v-if="index > 0"> · </template
-        ><span :class="part.tone">{{ part.text }}</span></template
+        ><span
+          v-if="part.help"
+          v-tooltip="part.help"
+          :class="[
+            part.tone,
+            'cursor-help underline decoration-yellow-400/50 decoration-dotted underline-offset-4',
+          ]"
+          >{{ part.text }}</span
+        ><span v-else :class="part.tone">{{ part.text }}</span></template
       >
     </span>
     <div
       id="account-exit-list"
       ref="list"
       class="relative flex flex-wrap gap-2"
-      :class="
+      :class="[
         expanded
           ? 'col-span-full mt-2 max-h-40 cursor-auto overflow-y-auto rounded-md border border-line bg-panel p-2'
-          : 'h-6 overflow-hidden max-md:col-span-full max-md:mt-2'
-      "
+          : 'h-6 overflow-hidden max-md:col-span-full max-md:mt-2',
+        { invisible: groups.length === 0 },
+      ]"
     >
       <span
         v-for="(group, index) in groups"

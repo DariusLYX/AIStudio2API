@@ -25,15 +25,12 @@ export interface EndpointGroup {
   endpoints: Endpoint[]
 }
 
-// openai、gemini 与 project 是 OpenAI API 参考、Gemini API 参考与本项目协议文档的地址
 const openai = 'https://developers.openai.com/api/reference/resources/'
 const gemini = 'https://ai.google.dev/api/'
 const project = 'https://github.com/Mag1cFall/AIStudio2API/blob/main/docs/protocol.md'
 
-// text 是 Gemini 请求中一段用户文字
 const text = [{ role: 'user', parts: [{ text: 'Hello' }] }]
 
-// endpointGroups 是本服务的全部公开端点，按协议与能力分组
 export const endpointGroups: EndpointGroup[] = [
   {
     name: 'Health',
@@ -375,6 +372,53 @@ export const endpointGroups: EndpointGroup[] = [
     ],
   },
   {
+    name: 'Gemini Voices',
+    description: 'access.endpoint.voices',
+    auth: 'gemini',
+    endpoints: [
+      {
+        method: 'POST',
+        path: '/v1beta/voices',
+        summary: 'access.ep.voiceCreate',
+        docs: `${gemini}voices`,
+        body: {
+          store: true,
+          voice: {
+            model: '{model}',
+            type: 'prompted',
+            display_name: 'Warm Narrator',
+            prompted: { input: 'A warm, calm narrator in her 40s with a gentle British accent.' },
+          },
+        },
+      },
+      {
+        method: 'GET',
+        path: '/v1beta/voices',
+        summary: 'access.ep.voiceList',
+        docs: `${gemini}voices`,
+      },
+      {
+        method: 'GET',
+        path: '/v1beta/voices/{id}',
+        summary: 'access.ep.voiceGet',
+        docs: `${gemini}voices`,
+      },
+      {
+        method: 'DELETE',
+        path: '/v1beta/voices/{id}',
+        summary: 'access.ep.voiceDelete',
+        docs: `${gemini}voices`,
+      },
+      {
+        method: 'POST',
+        path: '/v1beta/voices:improvePrompt',
+        summary: 'access.ep.voiceImprove',
+        docs: project,
+        body: { input: 'A warm narrator' },
+      },
+    ],
+  },
+  {
     name: 'Videos',
     description: 'access.endpoint.videos',
     auth: 'openai',
@@ -541,7 +585,16 @@ curl "$UPLOAD_URL" \\
           type: 'setup',
           model: '{model}',
           input_modalities: ['text'],
-          output_modalities: ['text'],
+          output_modalities: ['audio'],
+        },
+      },
+      {
+        method: 'GET',
+        path: '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+        summary: 'access.ep.liveStandard',
+        docs: `${gemini}live`,
+        socket: {
+          setup: { model: 'models/{model}', generationConfig: { responseModalities: ['AUDIO'] } },
         },
       },
       {

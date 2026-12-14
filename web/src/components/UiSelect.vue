@@ -8,7 +8,6 @@ interface SelectOption {
   title: string
 }
 
-// vnodeText 拼接 option 子节点中的文本
 function vnodeText(children: unknown): string {
   if (typeof children === 'string') return children
   if (Array.isArray(children))
@@ -63,9 +62,8 @@ export function keepSelected<T extends string>(values: T[], selected: string, al
     : [...values, selected as T]
 }
 
-// selectTriggerClass 是下拉框触发器的公共样式
 export const selectTriggerClass =
-  'group flex items-center justify-between gap-2 text-left transition-colors hover:border-gray-600 data-[state=open]:border-blue-500'
+  'group flex items-center justify-between gap-2 text-left transition-colors hover:border-gray-600 data-[state=open]:border-blue-500 disabled:opacity-60'
 
 // keepPrimarySelect 拦截非左键松开，中键滚动结束时不选中停留项
 export function keepPrimarySelect(event: PointerEvent) {
@@ -90,13 +88,14 @@ import UiIcon from './UiIcon.vue'
 defineOptions({ inheritAttrs: false })
 
 const model = defineModel<string | number>()
+defineProps<{ disabled?: boolean }>()
 const { options, selectedLabel, selectedKey } = useSelectOptions(model)
 // primed 在触发器首次获得焦点或首次打开后为真，此前不挂载选项列表
 const primed = ref(false)
 </script>
 
 <template>
-  <SelectRoot v-model="selectedKey" @update:open="primed = true">
+  <SelectRoot v-model="selectedKey" :disabled="disabled" @update:open="primed = true">
     <SelectTrigger v-bind="$attrs" :class="selectTriggerClass" @focus="primed = true">
       <span class="min-w-0 flex-1 truncate">{{ selectedLabel }}</span>
       <UiIcon
@@ -109,7 +108,7 @@ const primed = ref(false)
       <SelectContent
         position="popper"
         :side-offset="4"
-        class="ui-select-content z-[70] max-h-[min(280px,var(--reka-select-content-available-height))] max-w-[var(--reka-select-content-available-width)] min-w-[var(--reka-select-trigger-width)] overflow-hidden rounded-md border border-line bg-panel text-xs shadow-xl shadow-black/40"
+        class="ui-select-content z-[80] max-h-[min(280px,var(--reka-select-content-available-height))] max-w-[var(--reka-select-content-available-width)] min-w-[var(--reka-select-trigger-width)] overflow-hidden rounded-md border border-line bg-panel text-xs shadow-xl shadow-black/40"
       >
         <SelectViewport class="py-1" @pointerup.capture="keepPrimarySelect">
           <SelectItem

@@ -3,13 +3,13 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync/atomic"
-
-	"github.com/minio/selfupdate"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
@@ -19,24 +19,66 @@ func platformUpdateMode() string {
 	return "binary"
 }
 
-// install 下载当前系统与架构的发行包，校验 SHA-256 后替换可执行文件
+// install 经 resolveUpdateStream 取得目标可执行文件并原地替换
+// 清单可用时优先差分补丁或 .zst 整包，清单缺项时回落传统压缩包
 func (u *selfUpdater) install(ctx context.Context, release *githubRelease) error {
 	name, binary := releasePackage(release.TagName)
-	archive, err := u.download(ctx, release, name)
+	targetKey := runtime.GOOS + "-" + runtime.GOARCH
+	executable, _, err := u.resolveUpdateStream(ctx, release, targetKey, u.executable, name, binary)
 	if err != nil {
 		return err
 	}
-	executable, err := extractExecutable(archive, name, binary)
-	if err != nil {
-		return err
-	}
+	defer executable.Close()
 	u.setStage("install")
 	u.requests.logStage("service", "INFO", api.LogStage{Name: "在线更新", Step: 2, Steps: 2}, "替换可执行文件", "version", release.TagName)
-	if err := selfupdate.Apply(bytes.NewReader(executable), selfupdate.Options{TargetPath: u.executable}); err != nil {
-		if rollback := selfupdate.RollbackError(err); rollback != nil {
+	return replaceExecutable(u.executable, executable)
+}
+
+// replaceExecutable 以同目录原子改名方式替换 targetPath（默认权限 0o755，目标存在时沿用原权限）：
+// 先解析符号链接定位真实文件，写出 .<名>.new 后将原文件移为 .<名>.old 再换入新文件，失败时尝试回滚
+// Windows 无法删除运行中的旧文件时将其设为隐藏，留待下次启动清理
+func replaceExecutable(targetPath string, src io.Reader) error {
+	if resolved, err := filepath.EvalSymlinks(targetPath); err == nil {
+		targetPath = resolved
+	}
+	mode := os.FileMode(0o755)
+	if info, err := os.Stat(targetPath); err == nil {
+		mode = info.Mode().Perm()
+	}
+	dir := filepath.Dir(targetPath)
+	name := filepath.Base(targetPath)
+	newPath := filepath.Join(dir, "."+name+".new")
+	oldPath := filepath.Join(dir, "."+name+".old")
+
+	file, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return fmt.Errorf("替换可执行文件: %w", err)
+	}
+	_, writeErr := io.Copy(file, src)
+	closeErr := file.Close()
+	if writeErr != nil {
+		_ = os.Remove(newPath)
+		return fmt.Errorf("替换可执行文件: %w", writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(newPath)
+		return fmt.Errorf("替换可执行文件: %w", closeErr)
+	}
+
+	_ = os.Remove(oldPath)
+	if err := os.Rename(targetPath, oldPath); err != nil {
+		_ = os.Remove(newPath)
+		return fmt.Errorf("替换可执行文件: %w", err)
+	}
+	if err := os.Rename(newPath, targetPath); err != nil {
+		if rollback := os.Rename(oldPath, targetPath); rollback != nil {
 			return fmt.Errorf("替换可执行文件: %w；恢复原文件失败: %v", err, rollback)
 		}
+		_ = os.Remove(newPath)
 		return fmt.Errorf("替换可执行文件: %w", err)
+	}
+	if err := os.Remove(oldPath); err != nil {
+		_ = hideReplacedFile(oldPath)
 	}
 	return nil
 }

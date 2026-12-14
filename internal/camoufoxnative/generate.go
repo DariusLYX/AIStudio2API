@@ -4,27 +4,38 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
-	mathrand "math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/jsonscan"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/prooftime"
+	"github.com/Mag1cFall/AIStudio2API/internal/waa/rhythm"
 )
 
-// GenerateTurn 是在页面界面运行的一轮 GenerateContent：Body 第 ProofStart 到 ProofEnd 字节是 proof 字段，发送时换成页面应用为 Digest 取得的 proof；Digest 为 binding 的 SHA-256 十六进制，Result 是最后一个 user 轮次为函数结果时官网用户在函数调用块中输入的函数结果，其余为空
+// GenerateTurn 描述在页面界面运行的一轮 GenerateContent 请求
+//   - Body[ProofStart:ProofEnd]：待替换为页面为 Digest 现算 proof 的 JSON 字段切片
+//   - Digest：binding 的 SHA-256 十六进制串
+//   - Result：末轮为函数结果时粘贴进函数调用块的文本，普通对话为空
 type GenerateTurn struct {
-	Body       []byte
+	Body []byte
+	// Contents 可选：已归一化的每轮对话指纹（内联媒体与转 Drive 引用同形），为空时由 Body 解析
+	Contents   []json.RawMessage
 	ProofStart int
 	ProofEnd   int
 	Digest     string
 	Result     string
-	// Step 在界面运行进入每个界面步骤与页面发出 GenerateContent 时调用，为空时不报告
+	// Step 在进入每个界面步骤与页面发出 GenerateContent 时回调
 	Step func(GenerateStep)
 }
 
@@ -32,28 +43,18 @@ type GenerateTurn struct {
 type GenerateStep string
 
 const (
-	// StepAcquireTab 等待空闲的界面对话标签页
 	StepAcquireTab GenerateStep = "取得标签页"
-	// StepLockInput 等待其他请求的界面操作结束
-	StepLockInput GenerateStep = "等待其他请求的界面操作"
+	StepLockInput  GenerateStep = "等待其他请求的界面操作"
 	// StepSelectTab 选中标签页并等上一轮生成结束
-	StepSelectTab GenerateStep = "选中标签页"
-	// StepNewChat 点 New chat 并丢弃当前对话
-	StepNewChat GenerateStep = "新开对话"
-	// StepPastePrompt 点击输入框并粘贴提示词
-	StepPastePrompt GenerateStep = "粘贴提示词"
-	// StepWaitRunnable 等官网 Run 按钮可点
+	StepSelectTab    GenerateStep = "选中标签页"
+	StepNewChat      GenerateStep = "新开对话"
+	StepPastePrompt  GenerateStep = "粘贴提示词"
 	StepWaitRunnable GenerateStep = "等待 Run 可点"
-	// StepClickRun 点击 Run
-	StepClickRun GenerateStep = "点击 Run"
-	// StepClickRerun 点击最后一轮的 Rerun
-	StepClickRerun GenerateStep = "点击 Rerun"
-	// StepPasteResult 在函数调用块中点击函数响应输入框并粘贴函数结果
-	StepPasteResult GenerateStep = "粘贴函数结果"
-	// StepClickSubmit 点击函数调用块的提交按钮
-	StepClickSubmit GenerateStep = "点击提交"
-	// StepWaitSent 点击后等页面应用发出 GenerateContent
-	StepWaitSent GenerateStep = "等待页面发出请求"
+	StepClickRun     GenerateStep = "点击 Run"
+	StepClickRerun   GenerateStep = "点击 Rerun"
+	StepPasteResult  GenerateStep = "粘贴函数结果"
+	StepClickSubmit  GenerateStep = "点击提交"
+	StepWaitSent     GenerateStep = "等待页面发出请求"
 	// StepSent 页面已发出 GenerateContent，此后等待响应头
 	StepSent GenerateStep = "页面已发出请求"
 )
@@ -68,34 +69,136 @@ const (
 	turnInputTimeout = time.Minute
 	// pageSendTimeout 是页面进入运行后发出 GenerateContent 的上限，与载入页面时等官网 WAA service 与 WAA 程序图片请求的上限相同
 	pageSendTimeout = 30 * time.Second
+	// functionTabReserveDuration 是函数调用完成后为回传函数结果保留标签页不被其他对话抢占的时长
+	functionTabReserveDuration = 2 * time.Minute
 )
 
-// report 报告界面运行进入 step
 func (turn GenerateTurn) report(step GenerateStep) {
 	if turn.Step != nil {
 		turn.Step(step)
 	}
 }
 
-// stepTimeout 返回界面运行在 step 等满 limit 的错误
 func stepTimeout(step GenerateStep, limit time.Duration) error {
 	return fmt.Errorf("界面运行停在%s，%s 内没有完成", step, limit)
 }
 
-// chatTab 是运行界面对话的标签页
+// chatTab 是运行界面对话的标签页，除 contextID、page 与 activeGen 外均由 worker.mu 保护
 type chatTab struct {
 	contextID string
 	page      pageHandle
 	// busy 表示标签页正在运行一轮对话
 	busy bool
-	// model 是标签页上一轮成功完成的 GenerateContent 模型名，页面为空或上一轮未成功完成时为空
-	model string
 	// contents 是标签页上一轮成功完成的 GenerateContent 的 contents，页面没有对话或上一轮未成功完成时为空
 	contents []json.RawMessage
-	// dirty 表示上一轮请求在界面操作、点击 Run 后或流式传输中途失败，页面可能残留未同步的对话或弹窗状态
+	// chatModel 是标签页当前活跃对话（contents）所使用的模型全名，与页面 UI 所选模型 model 解耦，防止同文换模型误触 Rerun
+	chatModel string
+	// dirty 表示本标签页上一轮在发送、响应头或流式读取中途异常/未完成，下一轮使用前须实测页面是否为空并按需自愈清空
 	dirty bool
+	// rerunContents 是上一轮收到 200 响应头但在流完成前中止时的 contents，若页面最后一轮渲染了 Rerun 按钮则同对话重试时直接 Rerun 而不重新粘贴
+	rerunContents []json.RawMessage
+	// model 是标签页当前选中的官网模型（models/<id> 形式），用于减少重复切模型操作
+	model string
+	// desiredModel 是本标签页最近请求期望使用的官网模型，在页面空闲时间内异步切换
+	desiredModel string
+	// unselectable 记录在该标签页模型选择面板中未找到的官网模型，避免后续请求反复打开面板
+	unselectable map[string]bool
+	// resetting 表示一轮对话结束后正在后台新开对话、空闲切模型或页面正在原标签页重新载入
+	resetting bool
+	// idlePrepTimer 与 idlePrepGen 在标签页就绪或后台清空后短暂静置且无新请求到来时触发后台空闲准备（按需切模型、预装常驻拦截与预悬停 Run）
+	idlePrepTimer *time.Timer
+	idlePrepGen   uint64
+	// idlePrepCancel 在前台请求需要标签页时取消正在进行的后台空闲准备
+	idlePrepCancel context.CancelFunc
+	// idleCloseTimer 与 idleCloseGen 在并发多出的非主标签页持续空闲 extraTabIdleDelay 后关闭并回收该标签页
+	idleCloseTimer *time.Timer
+	idleCloseGen   uint64
+	// runHovered 表示空闲准备或后台新开对话后指针已沿微弧悬停在 Run 按钮上
+	runHovered bool
 	// unsent 表示输入框或函数响应输入框中留有已粘贴、页面没有发出的输入，下一轮全选后粘贴，原本要 Rerun 时先开新对话
 	unsent bool
+	// awaitingFunctionUntil 为函数调用回答完成后保留本标签页等待客户端回传函数结果的截止时刻
+	awaitingFunctionUntil time.Time
+	// activeGen 是本标签页当前正在进行的 Generate 会话
+	activeGen atomic.Pointer[generateSession]
+}
+
+// extraTabIdleDelay 为并发多出的非主标签页空闲后关闭回收的等待时长
+var extraTabIdleDelay = 60 * time.Second
+
+// stopExtraTabTimer 停止非主标签页尚未触发的空闲回收定时器；调用方持有 worker.mu
+func stopExtraTabTimer(tab *chatTab) {
+	tab.idleCloseGen++
+	if tab.idleCloseTimer != nil {
+		tab.idleCloseTimer.Stop()
+		tab.idleCloseTimer = nil
+	}
+}
+
+// scheduleExtraTabReclaim 在非主标签页空闲时安排关闭回收；调用方须持有 worker.mu
+// 若仍在函数结果预留期内，则在预留到期后再等待 extraTabIdleDelay 回收
+func (worker *Worker) scheduleExtraTabReclaim(tab *chatTab) {
+	if worker.closed || worker.client == nil || tab == nil || tab.contextID == worker.contextID || len(worker.chats) <= 1 ||
+		tab.busy || tab.resetting {
+		return
+	}
+	stopExtraTabTimer(tab)
+	delay := extraTabIdleDelay
+	if remaining := time.Until(tab.awaitingFunctionUntil); remaining > 0 {
+		delay += remaining
+	}
+	gen := tab.idleCloseGen
+	tab.idleCloseTimer = time.AfterFunc(delay, func() {
+		worker.reclaimExtraTab(tab, gen)
+	})
+}
+
+// reclaimExtraTab 在定时器到期且该非主标签页仍空闲无在途请求时将其移出 chats、关闭标签页并触发一次内存回收
+func (worker *Worker) reclaimExtraTab(tab *chatTab, gen uint64) {
+	worker.mu.Lock()
+	if worker.closed || worker.client == nil || tab.idleCloseGen != gen || tab.busy || tab.resetting ||
+		tab.contextID == worker.contextID || len(worker.chats) <= 1 {
+		worker.mu.Unlock()
+		return
+	}
+	if use := worker.tabs[tab.contextID]; use != nil && use.requests > 0 {
+		tab.idleCloseTimer = nil
+		worker.mu.Unlock()
+		return
+	}
+	idx := slices.Index(worker.chats, tab)
+	if idx < 0 {
+		tab.idleCloseTimer = nil
+		worker.mu.Unlock()
+		return
+	}
+	stopIdlePrepare(tab)
+	tab.idleCloseTimer = nil
+	worker.chats = slices.Delete(worker.chats, idx, idx+1)
+	worker.clearSelectedLocked(tab.contextID)
+	worker.syncReadyPages()
+	worker.notifyChats()
+	worker.mu.Unlock()
+	if err := worker.closeTab(tab.contextID); err != nil {
+		slog.Warn("关闭空闲多余 Camoufox 标签页失败", "context", tab.contextID, "error", err)
+		return
+	}
+	if worker.options.Headless && !worker.options.liveView {
+		go worker.minimizeMemory()
+	}
+}
+
+// stopIdlePrepare 停止标签页上尚未触发或进行中的后台空闲准备；调用方持有 worker.mu
+func stopIdlePrepare(tab *chatTab) {
+	tab.idlePrepGen++
+	if tab.idlePrepTimer != nil {
+		tab.idlePrepTimer.Stop()
+		tab.idlePrepTimer = nil
+	}
+	if tab.idlePrepCancel != nil {
+		tab.idlePrepCancel()
+		tab.idlePrepCancel = nil
+	}
 }
 
 // chatAction 是一轮界面对话在标签页上的操作
@@ -110,57 +213,87 @@ const (
 	chatRerun
 )
 
-// generateModel 返回 GenerateContent 正文顶层第 0 字段的模型名
-func generateModel(body []byte) string {
-	var fields []json.RawMessage
-	var model string
-	if json.Unmarshal(body, &fields) == nil && len(fields) > 0 {
-		_ = json.Unmarshal(fields[0], &model)
-	}
-	return model
-}
-
-// generateContents 返回 GenerateContent 正文的 contents
 func generateContents(body []byte) ([]json.RawMessage, error) {
-	var fields []json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil || len(fields) < 2 {
+	fields, ok := jsonscan.SplitArray(body)
+	if !ok || len(fields) < 2 {
+		var raw []json.RawMessage
+		err := json.Unmarshal(body, &raw)
 		return nil, fmt.Errorf("GenerateContent 正文缺少 contents: %v", err)
 	}
-	var contents []json.RawMessage
-	if err := json.Unmarshal(fields[1], &contents); err != nil {
+	contents, ok := jsonscan.SplitArray(fields[1])
+	if !ok {
+		var raw []json.RawMessage
+		err := json.Unmarshal(fields[1], &raw)
 		return nil, fmt.Errorf("解析 GenerateContent contents: %w", err)
 	}
 	return contents, nil
 }
 
+// generateModel 返回 GenerateContent 正文的模型全名（models/<id>），无效时返回空串
+func generateModel(body []byte) string {
+	model, ok := jsonscan.FirstString(body)
+	if !ok {
+		return ""
+	}
+	return fullModelName(strings.TrimSpace(model))
+}
+
+func fullModelName(model string) string {
+	if model == "" {
+		return ""
+	}
+	if strings.HasPrefix(model, "models/") {
+		return model
+	}
+	return "models/" + model
+}
+
+// shortModelName 去掉模型名的 models/ 前缀，与官网页面 URL 参数和模型列表 ID 一致
+func shortModelName(model string) string {
+	return strings.TrimPrefix(model, "models/")
+}
+
+const countTokensPath = "/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/CountTokens"
+
 // contentRole 返回 wire 轮次 [parts, role] 的角色
 func contentRole(content json.RawMessage) string {
-	var fields []json.RawMessage
-	var role string
-	if json.Unmarshal(content, &fields) == nil && len(fields) > 1 {
-		_ = json.Unmarshal(fields[1], &role)
+	fields, ok := jsonscan.SplitArray(content)
+	if !ok || len(fields) <= 1 {
+		return ""
 	}
+	var role string
+	_ = json.Unmarshal(fields[1], &role)
 	return role
 }
 
-// contentText 返回 wire 轮次各 Part 的非空文本以空格连接的结果
+// contentText 返回 wire 轮次各 Part 去掉空字符后的非空文本以空格连接的结果
 func contentText(content json.RawMessage) string {
-	var fields []json.RawMessage
-	var parts [][]json.RawMessage
-	if json.Unmarshal(content, &fields) != nil || len(fields) == 0 || json.Unmarshal(fields[0], &parts) != nil {
+	fields, ok := jsonscan.SplitArray(content)
+	if !ok || len(fields) == 0 {
 		return ""
 	}
-	values := make([]string, 0, len(parts))
-	for _, part := range parts {
+	rawParts, ok := jsonscan.SplitArray(fields[0])
+	if !ok {
+		return ""
+	}
+	values := make([]string, 0, len(rawParts))
+	for _, rawPart := range rawParts {
+		part, ok := jsonscan.SplitArray(rawPart)
+		if !ok || len(part) <= 1 || bytes.Equal(part[1], []byte("null")) {
+			continue
+		}
 		var text string
-		if len(part) > 1 && json.Unmarshal(part[1], &text) == nil && text != "" {
-			values = append(values, text)
+		if json.Unmarshal(part[1], &text) == nil {
+			if text = strings.ReplaceAll(text, "\x00", ""); text != "" {
+				values = append(values, text)
+			}
 		}
 	}
 	return strings.Join(values, " ")
 }
 
-// GeneratePrompt 返回 GenerateContent 正文最后一个轮次的文本，即官网用户在输入框中输入的提示词；最后一个轮次不是带文本的 user 轮次时返回 false
+// GeneratePrompt 返回 GenerateContent 正文最后一个轮次去掉空字符后的文本（官网输入框粘贴的提示词）
+// 最后一个轮次不是带非空文本的 user 轮次时返回 false
 func GeneratePrompt(body []byte) (string, bool) {
 	contents, err := generateContents(body)
 	if err != nil || len(contents) == 0 || contentRole(contents[len(contents)-1]) != "user" {
@@ -170,21 +303,32 @@ func GeneratePrompt(body []byte) (string, bool) {
 	return text, text != ""
 }
 
-// lastUserParts 返回 GenerateContent 正文最后一个轮次是 user 轮次时它的各 Part，否则为 nil
 func lastUserParts(body []byte) [][]json.RawMessage {
 	contents, err := generateContents(body)
 	if err != nil || len(contents) == 0 || contentRole(contents[len(contents)-1]) != "user" {
 		return nil
 	}
-	var turn []json.RawMessage
-	var parts [][]json.RawMessage
-	if json.Unmarshal(contents[len(contents)-1], &turn) != nil || len(turn) == 0 || json.Unmarshal(turn[0], &parts) != nil {
+	turn, ok := jsonscan.SplitArray(contents[len(contents)-1])
+	if !ok || len(turn) == 0 {
 		return nil
+	}
+	rawParts, ok := jsonscan.SplitArray(turn[0])
+	if !ok {
+		return nil
+	}
+	parts := make([][]json.RawMessage, 0, len(rawParts))
+	for _, rawPart := range rawParts {
+		part, ok := jsonscan.SplitArray(rawPart)
+		if !ok {
+			return nil
+		}
+		parts = append(parts, part)
 	}
 	return parts
 }
 
-// GenerateAttachments 返回 GenerateContent 正文最后一个 user 轮次中内联数据、Drive 文件与外部媒体 Part 的个数，即官网用户在输入框中加入的附件数
+// GenerateAttachments 返回 GenerateContent 正文最后一个 user 轮次中
+// 内联数据、Drive 文件与外部媒体 Part 的个数（官网输入框中加入的附件数）
 func GenerateAttachments(body []byte) int {
 	count := 0
 	for _, part := range lastUserParts(body) {
@@ -210,111 +354,19 @@ func GenerateFiles(body []byte) []string {
 	return files
 }
 
-// visibleContentText 返回 wire 轮次中非思考 Part（part[12] 为空）的可见文本（按空串拼接以兼容流式分块还原的模型轮）
-func visibleContentText(content json.RawMessage) string {
-	var fields []json.RawMessage
-	var parts [][]json.RawMessage
-	if json.Unmarshal(content, &fields) != nil || len(fields) == 0 || json.Unmarshal(fields[0], &parts) != nil {
-		return ""
-	}
-	values := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if len(part) > 12 && !bytes.Equal(bytes.TrimSpace(part[12]), []byte("null")) {
-			continue
-		}
-		var text string
-		if len(part) > 1 && json.Unmarshal(part[1], &text) == nil && text != "" {
-			values = append(values, text)
-		}
-	}
-	return strings.TrimSpace(strings.Join(values, ""))
-}
-
-// nonTextTurnParts 返回 wire 轮次中除思考 Part（part[12]）、思考签名（part[14]）与纯文本（part[1]）之外的其余 Part（如图片、文件、函数调用 part[10] 与函数结果 part[11]）的规范化列表
-func nonTextTurnParts(content json.RawMessage) string {
-	var fields []json.RawMessage
-	var parts [][]json.RawMessage
-	if json.Unmarshal(content, &fields) != nil || len(fields) == 0 || json.Unmarshal(fields[0], &parts) != nil {
-		return ""
-	}
-	var kept [][]json.RawMessage
-	for _, part := range parts {
-		if len(part) > 12 && !bytes.Equal(bytes.TrimSpace(part[12]), []byte("null")) {
-			continue
-		}
-		cleaned := make([]json.RawMessage, len(part))
-		copy(cleaned, part)
-		if len(cleaned) > 1 {
-			cleaned[1] = json.RawMessage("null")
-		}
-		if len(cleaned) > 14 {
-			cleaned[14] = json.RawMessage("null")
-		}
-		for len(cleaned) > 0 && bytes.Equal(bytes.TrimSpace(cleaned[len(cleaned)-1]), []byte("null")) {
-			cleaned = cleaned[:len(cleaned)-1]
-		}
-		if len(cleaned) > 0 {
-			kept = append(kept, cleaned)
-		}
-	}
-	if len(kept) == 0 {
-		return ""
-	}
-	encoded, _ := json.Marshal(kept)
-	return string(encoded)
-}
-
-// sameTurnContent 判断两个对话轮次是否表示同一轮对话（原始字节相同，或角色、非思考可见正文与非文本附件/函数调用均相同）
-func sameTurnContent(left, right json.RawMessage) bool {
-	if bytes.Equal(left, right) {
-		return true
-	}
-	roleL, roleR := contentRole(left), contentRole(right)
-	if roleL == "" || roleL != roleR {
-		return false
-	}
-	textL, textR := visibleContentText(left), visibleContentText(right)
-	nonTextL, nonTextR := nonTextTurnParts(left), nonTextTurnParts(right)
-	if textL == "" && nonTextL == "" {
-		return false
-	}
-	return textL == textR && nonTextL == nonTextR
-}
-
-// nextChatAction 按标签页上一轮的 contents 判断本轮的操作：contents 相同时 Rerun，在上一轮后追加 model 与 user 两轮时继续当前对话，上一轮 contents 为空时在当前对话后直接输入，其余情况先开新对话
+// nextChatAction 按上一轮 contents 判断本轮界面操作：为空时直接输入，语义相同时 Rerun
+// 在上一轮后恰追加 model 与 user 两轮时继续当前对话，其余情况先新开对话
 func nextChatAction(previous, contents []json.RawMessage) chatAction {
 	if previous == nil {
 		return chatContinue
 	}
-	equal := func(left, right []json.RawMessage) bool {
-		if len(left) != len(right) {
-			return false
-		}
-		for index := range left {
-			if !sameTurnContent(left[index], right[index]) {
-				return false
-			}
-		}
-		return true
-	}
-	if equal(previous, contents) {
+	if sameTurnSequence(previous, contents) {
 		return chatRerun
 	}
-	if len(contents) == len(previous)+2 && equal(previous, contents[:len(previous)]) && contentRole(contents[len(previous)]) == "model" {
+	if len(contents) == len(previous)+2 && sameTurnSequence(previous, contents[:len(previous)]) && contentRole(contents[len(previous)]) == "model" {
 		return chatContinue
 	}
 	return chatNew
-}
-
-// nextTabAction 结合上一轮模型与 contents 判断本轮标签页操作：切换模型时先开新对话，避免同文换模型被误判为原地 Rerun
-func nextTabAction(tabModel string, previous []json.RawMessage, model string, contents []json.RawMessage) chatAction {
-	if previous == nil {
-		return chatContinue
-	}
-	if tabModel != "" && model != "" && tabModel != model {
-		return chatNew
-	}
-	return nextChatAction(previous, contents)
 }
 
 // StartsNewChat 返回页面上一次发出的对话 previous 之后要发出 contents 时是否先开新对话
@@ -322,40 +374,16 @@ func StartsNewChat(previous, contents []json.RawMessage) bool {
 	return nextChatAction(previous, contents) == chatNew
 }
 
-// ContinuesChat 判断当前 Worker 是否有空闲标签页正在进行该对话的上一轮，供多账户调度器优先复用同一账户保持多轮连续对话
-func (worker *Worker) ContinuesChat(body []byte) bool {
-	contents, err := generateContents(body)
-	if err != nil || len(contents) == 0 {
-		return false
-	}
-	model := generateModel(body)
-	worker.mu.Lock()
-	defer worker.mu.Unlock()
-	for _, tab := range worker.chats {
-		if !tab.busy && !tab.dirty && len(tab.contents) > 0 {
-			action := nextTabAction(tab.model, tab.contents, model, contents)
-			if action == chatContinue || action == chatRerun {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// generateArmFunction 是在页面上为下一次 Run 安装一次性钩子的函数声明
-// 参数依次为页面对象、请求 ID、digest、head、tail 与通道；页面发送的正文换成 head + proof + tail
-// 通道先发出 {sent: true, proof, refresh, compute}，再依次发出响应头、正文块与结束标记
-// refresh 与 compute 是等待官网 WAA 初始化与重建和生成 proof 的毫秒数
-// request.release 之后返回的 proof 不改写页面的请求；request.cancel 之后的下一次可信点击在捕获阶段整次拦下
-const generateArmFunction = `(page, id, digest, head, tail, emit) => {
+// generateArmFunction 为下一次 Run 安装一次性钩子，拦截 makerSuite[page.key] 注入 digest 并挂载点击取消护栏
+// 参数依次为页面对象、请求 ID、digest 与通道；取到 proof 后经通道发出 {sent: true, proof, refresh, compute}，失败时发出 {error}
+// request.release 之后返回的 proof 不再通知通道；request.cancel 之后的下一次可信点击在捕获阶段整次拦下
+const generateArmFunction = `(page, id, digest, emit) => {
   const makerSuite = window.default_MakerSuite;
-  const open = XMLHttpRequest.prototype.open;
-  const send = XMLHttpRequest.prototype.send;
-  const request = {xhr: null, credit: 8, resume: null};
+  const request = {};
   (page.requests ||= new Map()).set(id, request);
-  let loaded = false, failure = "", wake = null;
   const guarded = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
-  let canceled = false, blocking = false;
+  let canceled = false, blocking = false, released = false;
+  const unguard = () => guarded.forEach(type => removeEventListener(type, guard, true));
   const guard = event => {
     if (!event.isTrusted) return;
     if (event.type === "pointerdown") blocking = canceled;
@@ -365,81 +393,1138 @@ const generateArmFunction = `(page, id, digest, head, tail, emit) => {
     }
     if (event.type === "click") unguard();
   };
-  const unguard = () => guarded.forEach(type => removeEventListener(type, guard, true));
   guarded.forEach(type => addEventListener(type, guard, true));
   request.cancel = () => canceled = true;
-  const changed = () => {
-    wake?.();
-    wake = null;
-  };
-  const next = () => new Promise(resolve => wake = resolve);
   makerSuite[page.key] = function(service) {
     makerSuite[page.key] = page.original;
     request.started = true;
     const timing = (` + proofTimingFunction + `)(service);
     return page.original.call(this, service, digest).then(proof => {
-      if (failure) return proof;
-      const {refresh, compute} = timing();
-      XMLHttpRequest.prototype.open = function(method, url) {
-        if (String(url).endsWith("` + generateContentPath + `")) {
-          XMLHttpRequest.prototype.open = open;
-          const xhr = this;
-          request.xhr = xhr;
-          xhr.send = function() {
-            delete xhr.send;
-            xhr.addEventListener("readystatechange", changed);
-            xhr.addEventListener("progress", changed);
-            xhr.addEventListener("load", () => {
-              loaded = true;
-              changed();
-            });
-            xhr.addEventListener("error", () => {
-              failure = "NetworkError when attempting to fetch resource.";
-              changed();
-            });
-            xhr.addEventListener("abort", () => {
-              failure = "AbortError: The operation was aborted.";
-              changed();
-              request.resume?.();
-            });
-            emit(JSON.stringify({sent: true, proof, refresh, compute}));
-            return send.call(xhr, head + JSON.stringify(proof) + tail);
-          };
-        }
-        return open.apply(this, arguments);
-      };
+      if (!released) {
+        const {refresh, compute} = timing();
+        emit(JSON.stringify({sent: true, proof, refresh, compute}));
+      }
+      page.requests?.delete(id);
       return proof;
+    }, err => {
+      if (!released) emit(JSON.stringify({error: String(err)}));
+      page.requests?.delete(id);
+      throw err;
     });
   };
   request.release = () => {
+    released = true;
     unguard();
-    if (request.xhr) return;
     if (makerSuite[page.key] !== page.original) makerSuite[page.key] = page.original;
-    if (XMLHttpRequest.prototype.open !== open) XMLHttpRequest.prototype.open = open;
-    failure = "AbortError: The operation was aborted.";
-    changed();
+    page.requests?.delete(id);
   };
-` + protectedPump + `}`
+}`
 
-// generateCancelFunction 是让页面拦下界面运行还没有按下的点击的函数声明，参数为页面对象与请求 ID
-const generateCancelFunction = `(page, id) => page.requests?.get(id)?.cancel()`
+// chromeStreamBridgeFunction 在浏览器主窗口界面层一次性安装常驻 XPCOM 网络桥（window.__aistudioBridge）
+//   - 页面载入监听（startLoad/endLoad）：采集目录 RPC、GenerateAccessToken、公共头、/generate_204 图片与前端主程序 URL
+//   - 请求改写（http-on-modify-request）：替换已登记 GenerateContent 正文与伴随 CountTokens 模型名，
+//     未登记或已取消的 GenerateContent 以 NS_BINDING_ABORTED 中止
+//   - 响应转发（http-on-examine-*response）：经 nsIStreamListenerTee 与 nsIStreamConverterService 解压，
+//     按 "streamId|payload" 流式推回 BiDi 通道
+const chromeStreamBridgeFunction = `(emit, filterUcid) => {
+  if (window.__aistudioBridge) return;
+  const targetUcid = Number(filterUcid) || 0;
+  const { NetUtil } = ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
+  const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
+  const armedByContext = new Map();
+  const boundByChannelId = new Map();
+  const activeByStream = new Map();
+  const pendingChannels = new Map();
+  const readyBodies = new Map();
+  const directAllowed = new Map();
+  const countRewriteByContext = new Map();
+  const loadWatch = new Map();
+  const loadRespChannels = new Map();
+  const loadRPCNames = new Set(["GetLoggingContext", "GetAiStudioBenefitTier", "ListModels"]);
+  const statusErrorMessage = code => code === Cr.NS_BINDING_ABORTED
+    ? "AbortError: The operation was aborted."
+    : "NetworkError when attempting to fetch resource.";
+  const bytesToBase64 = bytes => {
+    if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+    let binary = "";
+    for (let start = 0; start < bytes.length; start += 32768) {
+      binary += String.fromCharCode(...bytes.subarray(start, start + 32768));
+    }
+    return btoa(binary);
+  };
+  const matchContextId = httpChannel => {
+    try {
+      const li = httpChannel.loadInfo;
+      if (!li) return "";
+      const bcId = li.browsingContextID || li.frameBrowsingContextID || li.topBrowsingContextID;
+      if (!bcId) return "";
+      const bc = BrowsingContext.get(bcId);
+      if (!bc) return "";
+      return NavigableManager.getIdForBrowsingContext(bc) || NavigableManager.getIdForBrowsingContext(bc.top) || "";
+    } catch (_) {
+      return "";
+    }
+  };
+  const matchTopContextId = httpChannel => {
+    try {
+      const li = httpChannel.loadInfo;
+      if (!li) return "";
+      const bcId = li.topBrowsingContextID || li.browsingContextID || li.frameBrowsingContextID;
+      if (!bcId) return "";
+      const bc = BrowsingContext.get(bcId);
+      if (!bc) return "";
+      return NavigableManager.getIdForBrowsingContext(bc.top || bc) || NavigableManager.getIdForBrowsingContext(bc) || "";
+    } catch (_) {
+      return "";
+    }
+  };
+  const channelKey = httpChannel => {
+    try {
+      return String(httpChannel.QueryInterface(Ci.nsIIdentifiableChannel).channelId);
+    } catch (_) {
+      try { return String(ChannelWrapper.get(httpChannel).id); } catch (_) { return ""; }
+    }
+  };
+  const teeResponse = (httpChannel, encodingHeader, onChunk, onDone, onError) => {
+    const state = {finished: false, pipe: null};
+    const finishError = msg => {
+      if (state.finished) return;
+      state.finished = true;
+      try { state.pipe?.outputStream?.close(); } catch (_) {}
+      try { state.pipe?.inputStream?.close(); } catch (_) {}
+      onError(msg);
+    };
+    const cancel = () => {
+      state.finished = true;
+      try { state.pipe?.outputStream?.close(); } catch (_) {}
+      try { state.pipe?.inputStream?.close(); } catch (_) {}
+    };
+    try {
+      const pipe = Cc["@mozilla.org/pipe;1"].createInstance(Ci.nsIPipe);
+      pipe.init(true, true, 8192, 0xffffffff, null);
+      state.pipe = pipe;
+      let converter = null, activeReq = null, offset = 0, stopReceived = false, stopStatus = Cr.NS_OK, streamClosed = false;
+      const emitSink = {
+        QueryInterface: ChromeUtils.generateQI(["nsIStreamListener", "nsIRequestObserver"]),
+        onStartRequest() {},
+        onDataAvailable(request, inputStream, off, count) {
+          if (count <= 0) return;
+          const buf = NetUtil.readInputStream(inputStream, count);
+          if (state.finished) return;
+          onChunk(new Uint8Array(buf));
+        },
+        onStopRequest() {},
+      };
+      const maybeFinish = () => {
+        if (state.finished || !stopReceived || !streamClosed) return;
+        if (!Components.isSuccessCode(stopStatus)) {
+          finishError(statusErrorMessage(stopStatus));
+          return;
+        }
+        try { converter?.onStopRequest(activeReq, stopStatus); } catch (err) { finishError(String(err)); return; }
+        state.finished = true;
+        try { pipe.inputStream.close(); } catch (_) {}
+        onDone();
+      };
+      const reader = {
+        QueryInterface: ChromeUtils.generateQI(["nsIInputStreamCallback"]),
+        onInputStreamReady() { drain(); },
+      };
+      const drain = () => {
+        if (state.finished) return;
+        const sink = converter || emitSink;
+        for (;;) {
+          let avail = -1;
+          try { avail = pipe.inputStream.available(); } catch (_) { avail = -1; }
+          if (avail > 0) {
+            try { sink.onDataAvailable(activeReq, pipe.inputStream, offset, avail); } catch (err) { finishError(String(err)); return; }
+            offset += avail;
+            continue;
+          }
+          if (avail === 0) {
+            pipe.inputStream.asyncWait(reader, 0, 0, Services.tm.mainThread);
+            return;
+          }
+          streamClosed = true;
+          maybeFinish();
+          return;
+        }
+      };
+      const tee = Cc["@mozilla.org/network/stream-listener-tee;1"].createInstance(Ci.nsIStreamListenerTee);
+      const requestObserver = {
+        QueryInterface: ChromeUtils.generateQI(["nsIRequestObserver"]),
+        onStartRequest(request) {
+          activeReq = request;
+          const encodings = encodingHeader.split(",").map(s => s.trim().toLowerCase()).filter(s => s && s !== "identity");
+          if (encodings.length > 0) {
+            const scs = Cc["@mozilla.org/streamConverters;1"].getService(Ci.nsIStreamConverterService);
+            let nextListener = emitSink;
+            for (const rawEnc of encodings) {
+              const enc = rawEnc === "x-gzip" ? "gzip" : rawEnc;
+              converter = scs.asyncConvertData(enc, "uncompressed", nextListener, null);
+              nextListener = converter;
+            }
+            converter?.onStartRequest(request, null);
+          }
+          drain();
+        },
+        onStopRequest(request, statusCode) {
+          activeReq = request;
+          stopReceived = true;
+          stopStatus = statusCode;
+          try { pipe.outputStream.close(); } catch (_) {}
+          drain();
+          if (!state.finished && !Components.isSuccessCode(statusCode)) {
+            finishError(statusErrorMessage(statusCode));
+          }
+        },
+      };
+      const originalListener = httpChannel.QueryInterface(Ci.nsITraceableChannel).setNewListener(tee);
+      tee.init(originalListener, pipe.outputStream, requestObserver);
+    } catch (err) {
+      finishError(String(err));
+    }
+    return {cancel};
+  };
+  const applyBodyBytes = (httpChannel, bin) => {
+    const hi = httpChannel.QueryInterface(Ci.nsIHttpChannelInternal);
+    const prevObservers = hi.requestObserversCalled;
+    hi.requestObserversCalled = false;
+    try {
+      const up = httpChannel.QueryInterface(Ci.nsIUploadChannel2);
+      const stream = Cc["@mozilla.org/io/string-input-stream;1"].createInstance(Ci.nsIStringInputStream);
+      stream.setByteStringData(bin);
+      up.explicitSetUploadStream(stream, null, -1, httpChannel.requestMethod, false);
+      httpChannel.setRequestHeader("Content-Length", String(bin.length), false);
+    } finally {
+      hi.requestObserversCalled = prevObservers;
+    }
+  };
+  const readUploadBody = httpChannel => {
+    let stream;
+    try { stream = httpChannel.QueryInterface(Ci.nsIUploadChannel).uploadStream; } catch (_) { return null; }
+    if (!stream) return null;
+    let seekable = null;
+    try { seekable = stream.QueryInterface(Ci.nsISeekableStream); } catch (_) {}
+    let pos = 0;
+    if (seekable) {
+      try { pos = seekable.tell(); seekable.seek(Ci.nsISeekableStream.NS_SEEK_SET, 0); } catch (_) {}
+    }
+    let raw = "";
+    try {
+      const avail = stream.available();
+      if (avail > 0) {
+        const bis = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+        bis.setInputStream(stream);
+        raw = bis.readBytes(avail);
+      }
+    } finally {
+      if (seekable) {
+        try { seekable.seek(Ci.nsISeekableStream.NS_SEEK_SET, pos); } catch (_) {}
+      }
+    }
+    const sep = raw.indexOf("\r\n\r\n");
+    if (sep >= 0 && !raw.startsWith("[") && raw.slice(0, sep).toLowerCase().includes("content-type:")) {
+      return raw.slice(sep + 4);
+    }
+    return raw;
+  };
+  const rewriteCountModel = (bin, targetModel) => {
+    if (!bin || !targetModel) return null;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    let fields;
+    try { fields = JSON.parse(new TextDecoder().decode(bytes)); } catch (_) { return null; }
+    if (!Array.isArray(fields) || fields.length === 0 || typeof fields[0] !== "string" || !fields[0].startsWith("models/")) {
+      return null;
+    }
+    let changed = false;
+    if (fields[0] !== targetModel) {
+      fields[0] = targetModel;
+      changed = true;
+    }
+    if (fields.length > 2 && Array.isArray(fields[2]) && fields[2].length > 0 && typeof fields[2][0] === "string" && fields[2][0].startsWith("models/") && fields[2][0] !== targetModel) {
+      fields[2][0] = targetModel;
+      changed = true;
+    }
+    if (!changed) return null;
+    const encoded = new TextEncoder().encode(JSON.stringify(fields));
+    let out = "";
+    for (let start = 0; start < encoded.length; start += 32768) {
+      out += String.fromCharCode(...encoded.subarray(start, start + 32768));
+    }
+    return out;
+  };
+  const observer = {
+    observe(subject, topic) {
+      let httpChannel;
+      try { httpChannel = subject.QueryInterface(Ci.nsIHttpChannel); } catch (_) { return; }
+      if (targetUcid > 0 && (httpChannel.loadInfo?.originAttributes?.userContextId || 0) !== targetUcid) return;
+      if (topic === "http-on-modify-request") {
+        let filePath = "";
+        try { filePath = httpChannel.URI.filePath; } catch (_) { return; }
+        if (loadWatch.size > 0) {
+          let host = "";
+          try { host = httpChannel.URI.asciiHost.toLowerCase(); } catch (_) {}
+          if (httpChannel.requestMethod === "POST" && host === "alkalimakersuite-pa.clients6.google.com") {
+            const ctxId = matchTopContextId(httpChannel);
+            const watch = ctxId ? loadWatch.get(ctxId) : null;
+            if (watch) {
+              if (!watch.headersSent) {
+                let visitId = "";
+                try { visitId = httpChannel.getRequestHeader("x-aistudio-visit-id"); } catch (_) {}
+                if (visitId) {
+                  const hdrs = {};
+                  try {
+                    httpChannel.visitRequestHeaders({
+                      visitHeader(name, value) {
+                        if (name) hdrs[name.toLowerCase()] = value;
+                      },
+                    });
+                  } catch (_) {}
+                  watch.headersSent = true;
+                  emit("load|" + ctxId + "|" + JSON.stringify({headers: hdrs}));
+                }
+              }
+              if (filePath === "` + accessTokenPath + `") {
+                const key = channelKey(httpChannel);
+                if (key) loadRespChannels.set(key, {ctxId, kind: "accessToken"});
+              } else {
+                const base = filePath.slice(filePath.lastIndexOf("/") + 1);
+                if (loadRPCNames.has(base)) {
+                  const key = channelKey(httpChannel);
+                  if (key) loadRespChannels.set(key, {ctxId, kind: "rpc", name: base});
+                }
+              }
+            }
+          } else if (host === "aistudio.google.com" && (filePath === "/generate_204" || filePath.endsWith("/generate_204"))) {
+            const ctxId = matchTopContextId(httpChannel);
+            const watch = ctxId ? loadWatch.get(ctxId) : null;
+            if (watch && !watch.imageSent) {
+              const key = channelKey(httpChannel);
+              if (key) loadRespChannels.set(key, {ctxId, kind: "image"});
+            }
+          } else if (host === "www.gstatic.com" && filePath.includes("/boq-makersuite/_/js/") && filePath.endsWith("/m=_b")) {
+            const ctxId = matchTopContextId(httpChannel);
+            const watch = ctxId ? loadWatch.get(ctxId) : null;
+            if (watch && !watch.bundleSent) {
+              const key = channelKey(httpChannel);
+              if (key) loadRespChannels.set(key, {ctxId, kind: "bundle", url: httpChannel.URI.spec});
+            }
+          }
+        }
+        if (httpChannel.requestMethod !== "POST") return;
+        if (filePath.endsWith("` + generateContentPath + `")) {
+          const ctxId = matchContextId(httpChannel);
+          if (!ctxId) return;
+          const streamId = armedByContext.get(ctxId);
+          if (!streamId) {
+            if ((directAllowed.get(ctxId) || 0) > 0) return;
+            try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+            return;
+          }
+          armedByContext.delete(ctxId);
+          const key = channelKey(httpChannel);
+          if (!key) {
+            readyBodies.delete(streamId);
+            try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+            emit(streamId + "|" + JSON.stringify({error: "缺少网络请求标识"}));
+            return;
+          }
+          const ready = readyBodies.get(streamId);
+          if (ready !== undefined) {
+            readyBodies.delete(streamId);
+            try {
+              applyBodyBytes(httpChannel, atob(ready));
+            } catch (err) {
+              try { httpChannel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+              emit(streamId + "|" + JSON.stringify({error: "替换请求正文失败: " + String(err)}));
+              return;
+            }
+            boundByChannelId.set(key, {streamId, channel: httpChannel});
+            emit(streamId + "|" + JSON.stringify({sent: true}));
+          } else {
+            boundByChannelId.set(key, {streamId, channel: httpChannel});
+            httpChannel.suspend();
+            pendingChannels.set(streamId, {channel: httpChannel, key});
+          }
+          return;
+        }
+        if (countRewriteByContext.size > 0 && filePath.endsWith("` + countTokensPath + `")) {
+          const ctxId = matchContextId(httpChannel);
+          if (!ctxId) return;
+          const rule = countRewriteByContext.get(ctxId);
+          if (!rule) return;
+          countRewriteByContext.delete(ctxId);
+          if (Date.now() > rule.until) return;
+          try {
+            const raw = readUploadBody(httpChannel);
+            const rewritten = rewriteCountModel(raw, rule.model);
+            if (rewritten !== null) {
+              applyBodyBytes(httpChannel, rewritten);
+            }
+          } catch (_) {}
+        }
+        return;
+      }
+      if (boundByChannelId.size === 0 && loadRespChannels.size === 0) return;
+      const key = channelKey(httpChannel);
+      if (!key) return;
+      const loadEntry = loadRespChannels.get(key);
+      if (loadEntry) {
+        loadRespChannels.delete(key);
+        const watch = loadWatch.get(loadEntry.ctxId);
+        if (!watch) return;
+        if (loadEntry.kind === "image") {
+          watch.imageSent = true;
+          emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({image: true}));
+          return;
+        }
+        if (loadEntry.kind === "bundle") {
+          if (topic !== "http-on-stop-request") {
+            watch.bundleSent = true;
+            emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({bundle: loadEntry.url}));
+          }
+          return;
+        }
+        if (topic === "http-on-stop-request") return;
+        let status = 0;
+        try { status = httpChannel.responseStatus; } catch (_) {}
+        if (loadEntry.kind === "accessToken" && status !== 200) {
+          emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({accessTokenStatus: status}));
+          return;
+        }
+        let encodingHeader = "";
+        try {
+          httpChannel.visitResponseHeaders({
+            visitHeader(name, value) {
+              if (name.toLowerCase() === "content-encoding") {
+                encodingHeader = encodingHeader ? encodingHeader + "," + value : value;
+              }
+            },
+          });
+        } catch (_) {}
+        const chunks = [];
+        teeResponse(
+          httpChannel,
+          encodingHeader,
+          bytes => chunks.push(bytes),
+          () => {
+            if (!loadWatch.has(loadEntry.ctxId)) return;
+            let total = 0;
+            for (const c of chunks) total += c.length;
+            const merged = new Uint8Array(total);
+            let pos = 0;
+            for (const c of chunks) { merged.set(c, pos); pos += c.length; }
+            const b64 = bytesToBase64(merged);
+            if (loadEntry.kind === "rpc") {
+              emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({rpc: loadEntry.name, bodyB64: b64}));
+            } else {
+              emit("load|" + loadEntry.ctxId + "|" + JSON.stringify({accessTokenStatus: 200, accessTokenBodyB64: b64}));
+            }
+          },
+          () => {},
+        );
+        return;
+      }
+      const bound = boundByChannelId.get(key);
+      if (!bound) return;
+      const streamId = bound.streamId;
+      boundByChannelId.delete(key);
+      const send = payload => emit(streamId + "|" + payload);
+      if (topic === "http-on-stop-request") {
+        const code = httpChannel.status || 0;
+        send(JSON.stringify({error: Components.isSuccessCode(code) ? "NetworkError: response ended without headers." : statusErrorMessage(code)}));
+        return;
+      }
+      const headers = [];
+      let encodingHeader = "";
+      try {
+        httpChannel.visitResponseHeaders({
+          visitHeader(name, value) {
+            const lower = name.toLowerCase();
+            if (lower === "content-encoding") {
+              encodingHeader = encodingHeader ? encodingHeader + "," + value : value;
+              return;
+            }
+            if (lower === "content-length") return;
+            headers.push([name, value]);
+          },
+        });
+      } catch (_) {}
+      let status = 0;
+      try { status = httpChannel.responseStatus; } catch (_) {}
+      send(JSON.stringify({status, headers}));
+      const handle = teeResponse(
+        httpChannel,
+        encodingHeader,
+        bytes => send(bytesToBase64(bytes)),
+        () => {
+          activeByStream.delete(streamId);
+          send(JSON.stringify({done: true}));
+        },
+        msg => {
+          activeByStream.delete(streamId);
+          send(JSON.stringify({error: msg}));
+        },
+      );
+      activeByStream.set(streamId, handle);
+    },
+  };
+  const bridgeTopics = [
+    "http-on-modify-request",
+    "http-on-examine-response",
+    "http-on-examine-cached-response",
+    "http-on-examine-merged-response",
+    "http-on-stop-request",
+  ];
+  for (const t of bridgeTopics) Services.obs.addObserver(observer, t);
+  let destroyed = false;
+  const destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    for (const t of bridgeTopics) {
+      try { Services.obs.removeObserver(observer, t); } catch (_) {}
+    }
+    delete window.__aistudioBridge;
+  };
+  window.addEventListener("unload", destroy, { once: true });
+  window.__aistudioBridge = {
+    destroy,
+    startLoad(contextId) {
+      loadWatch.set(String(contextId), {headersSent: false, bundleSent: false, imageSent: false});
+    },
+    endLoad(contextId) {
+      const ctx = String(contextId);
+      loadWatch.delete(ctx);
+      for (const [k, v] of loadRespChannels) {
+        if (v.ctxId === ctx) loadRespChannels.delete(k);
+      }
+    },
+    armContext(contextId, streamId, countModel, countTtlMs) {
+      const ctx = String(contextId), sid = String(streamId);
+      readyBodies.delete(sid);
+      armedByContext.set(ctx, sid);
+      const model = String(countModel || "");
+      if (model) {
+        countRewriteByContext.set(ctx, {model, until: Date.now() + Number(countTtlMs || 0)});
+      } else {
+        countRewriteByContext.delete(ctx);
+      }
+    },
+    deliverBody(streamId, b64) {
+      const sid = String(streamId);
+      const pending = pendingChannels.get(sid);
+      if (pending) {
+        pendingChannels.delete(sid);
+        try {
+          applyBodyBytes(pending.channel, atob(String(b64)));
+        } catch (err) {
+          boundByChannelId.delete(pending.key);
+          try { pending.channel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+          try { pending.channel.resume(); } catch (_) {}
+          throw err;
+        }
+        emit(sid + "|" + JSON.stringify({sent: true}));
+        pending.channel.resume();
+        return "resumed";
+      }
+      for (const value of armedByContext.values()) {
+        if (value === sid) {
+          readyBodies.set(sid, String(b64));
+          return "queued";
+        }
+      }
+      return "canceled";
+    },
+    unarm(contextId, streamId) {
+      const ctx = String(contextId), sid = String(streamId);
+      if (armedByContext.get(ctx) === sid) armedByContext.delete(ctx);
+      countRewriteByContext.delete(ctx);
+      readyBodies.delete(sid);
+      const pending = pendingChannels.get(sid);
+      if (pending) {
+        pendingChannels.delete(sid);
+        boundByChannelId.delete(pending.key);
+        try { pending.channel.cancel(Cr.NS_BINDING_ABORTED); } catch (_) {}
+        try { pending.channel.resume(); } catch (_) {}
+      }
+      for (const [k, v] of boundByChannelId) {
+        if (v.streamId === sid) {
+          boundByChannelId.delete(k);
+        }
+      }
+      const st = activeByStream.get(sid);
+      if (st) {
+        activeByStream.delete(sid);
+        st.cancel();
+      }
+    },
+    allowDirect(contextId) {
+      const ctx = String(contextId);
+      directAllowed.set(ctx, (directAllowed.get(ctx) || 0) + 1);
+    },
+    revokeDirect(contextId) {
+      const ctx = String(contextId);
+      const next = (directAllowed.get(ctx) || 0) - 1;
+      if (next <= 0) directAllowed.delete(ctx);
+      else directAllowed.set(ctx, next);
+    },
+  };
+}`
 
-// Generate 像官网用户一样在标签页界面运行一轮 GenerateContent：按标签页上一轮的模型与对话决定原页继续、Rerun 或先点 New chat 新开对话；输入框无焦点时以可信指针点击输入框，粘贴最后一个 user 轮次文本开头后点击 Run，页面应用自己取 proof、构造请求头并发出请求，发送时正文换成 turn 的正文；最后一个 user 轮次是函数结果时在对应标签页的函数调用块中粘贴并提交；一轮成功完成后对话保留在当前标签页并在空闲期异步模拟阅读浏览，中途异常或未完成时标记 dirty 供下一轮自愈清空；全部标签页都在运行对话时在新标签页中载入官网页面
-func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (*ProtectedResponse, error) {
-	contents, err := generateContents(turn.Body)
+const (
+	chromeBridgeStartLoadFunction    = `contextId => window.__aistudioBridge?.startLoad(contextId)`
+	chromeBridgeEndLoadFunction      = `contextId => window.__aistudioBridge?.endLoad(contextId)`
+	chromeBridgeArmFunction          = `(contextId, streamId, countModel, countTtlMs) => window.__aistudioBridge?.armContext(contextId, streamId, countModel, countTtlMs)`
+	chromeBridgeDeliverBodyFunction  = `(streamId, b64) => window.__aistudioBridge ? window.__aistudioBridge.deliverBody(streamId, b64) : "missing"`
+	chromeBridgeUnarmFunction        = `(contextId, streamId) => window.__aistudioBridge?.unarm(contextId, streamId)`
+	chromeBridgeAllowDirectFunction  = `contextId => window.__aistudioBridge?.allowDirect(contextId)`
+	chromeBridgeRevokeDirectFunction = `contextId => window.__aistudioBridge?.revokeDirect(contextId)`
+)
+
+// bridgeStream 聚合主窗口流式桥为单次 Generate 转发的响应通道与发出确认通道
+type bridgeStream struct {
+	channel *bidiChannel
+	sentAck chan string
+}
+
+// ensureChromeStreamBridge 一次性在当前账户窗口界面层安装常驻流式响应桥并启动单通道分发协程
+func (worker *Worker) ensureChromeStreamBridge(ctx context.Context) error {
+	worker.mu.Lock()
+	if worker.chromeBridgeReady {
+		worker.mu.Unlock()
+		return nil
+	}
+	worker.mu.Unlock()
+	worker.bridgeInitMu.Lock()
+	defer worker.bridgeInitMu.Unlock()
+	worker.mu.Lock()
+	if worker.chromeBridgeReady {
+		worker.mu.Unlock()
+		return nil
+	}
+	worker.mu.Unlock()
+	if _, err := worker.ensureChromeChannel(ctx); err != nil {
+		return err
+	}
+	bridgeChID := "bridge:" + rand.Text()
+	bridgeCh, err := worker.client.openChannel(bridgeChID)
+	if err != nil {
+		return fmt.Errorf("打开主窗口流式响应桥通道: %w", err)
+	}
+	if _, err := worker.chromeCallFunction(ctx, chromeStreamBridgeFunction, bidiChannelArgument(bridgeChID), int(worker.userContextID)); err != nil {
+		worker.client.closeChannel(bridgeChID)
+		return fmt.Errorf("安装主窗口流式响应桥: %w", err)
+	}
+	bridgeCtx, cancel := context.WithCancel(context.Background())
+	worker.bridgeMu.Lock()
+	if worker.bridgeStreams == nil {
+		worker.bridgeStreams = make(map[string]*bridgeStream)
+	}
+	worker.bridgeCancel = cancel
+	worker.bridgeMu.Unlock()
+	worker.bridgeDirectMu.Lock()
+	worker.genRouteMu.Lock()
+	var activeDirect []string
+	for cid, count := range worker.directGen {
+		for range count {
+			activeDirect = append(activeDirect, cid)
+		}
+	}
+	worker.genRouteMu.Unlock()
+	for _, cid := range activeDirect {
+		_, _ = worker.chromeCallFunction(ctx, chromeBridgeAllowDirectFunction, cid)
+	}
+	worker.mu.Lock()
+	worker.chromeBridgeReady = true
+	worker.chromeBridgeChID = bridgeChID
+	worker.mu.Unlock()
+	worker.bridgeDirectMu.Unlock()
+	go func() {
+		for {
+			raw, err := bridgeCh.next(bridgeCtx)
+			if err != nil {
+				worker.bridgeMu.Lock()
+				for _, entry := range worker.bridgeStreams {
+					select {
+					case entry.sentAck <- err.Error():
+					default:
+					}
+					entry.channel.finish(err)
+				}
+				worker.bridgeMu.Unlock()
+				return
+			}
+			sid, payload, ok := strings.Cut(raw, "|")
+			if !ok {
+				continue
+			}
+			if sid == "load" {
+				if ctxID, body, ok := strings.Cut(payload, "|"); ok {
+					worker.client.applyBridgeLoadEvent(ctxID, body)
+				}
+				continue
+			}
+			worker.bridgeMu.Lock()
+			entry := worker.bridgeStreams[sid]
+			worker.bridgeMu.Unlock()
+			if entry == nil {
+				continue
+			}
+			if payload == `{"sent":true}` {
+				select {
+				case entry.sentAck <- "":
+				default:
+				}
+				continue
+			}
+			if strings.HasPrefix(payload, `{"error":`) {
+				var msg protectedMessage
+				if json.Unmarshal([]byte(payload), &msg) == nil && msg.Error != "" {
+					select {
+					case entry.sentAck <- msg.Error:
+					default:
+					}
+				}
+			}
+			entry.channel.push(payload)
+		}
+	}()
+	return nil
+}
+
+func (worker *Worker) stopChromeStreamBridge() {
+	worker.bridgeMu.Lock()
+	cancel := worker.bridgeCancel
+	worker.bridgeCancel = nil
+	worker.bridgeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	worker.mu.Lock()
+	chID := worker.chromeBridgeChID
+	chromeCtxID := worker.chromeCtxID
+	wasReady := worker.chromeBridgeReady
+	client := worker.client
+	host := worker.host
+	worker.chromeBridgeChID = ""
+	worker.chromeBridgeReady = false
+	worker.mu.Unlock()
+	if wasReady && chromeCtxID != "" && client != nil && (host == nil || host.alive()) {
+		destroyCtx, cancelDestroy := context.WithTimeout(context.Background(), time.Second)
+		_, _ = client.evaluate(destroyCtx, chromeCtxID, "window.__aistudioBridge?.destroy?.()")
+		cancelDestroy()
+	}
+	if chID != "" && client != nil {
+		client.closeChannel(chID)
+	}
+}
+
+func (worker *Worker) openBridgeStream(streamID string) *bridgeStream {
+	entry := &bridgeStream{
+		channel: &bidiChannel{notify: make(chan struct{}, 1)},
+		sentAck: make(chan string, 1),
+	}
+	worker.bridgeMu.Lock()
+	if worker.bridgeStreams == nil {
+		worker.bridgeStreams = make(map[string]*bridgeStream)
+	}
+	worker.bridgeStreams[streamID] = entry
+	worker.bridgeMu.Unlock()
+	return entry
+}
+
+func (worker *Worker) closeBridgeStream(streamID string) {
+	worker.bridgeMu.Lock()
+	delete(worker.bridgeStreams, streamID)
+	worker.bridgeMu.Unlock()
+}
+
+// notifyGenRoute 唤醒等待同一标签页 GenerateContent 路由槽释放的协程；调用方持有 genRouteMu
+func (worker *Worker) notifyGenRoute() {
+	if worker.genRouteChanged != nil {
+		close(worker.genRouteChanged)
+		worker.genRouteChanged = nil
+	}
+}
+
+// acquireArmedGenerate 等待标签页上正在进行的 SendProtected(GenerateContent) 结束后登记界面 Generate 占用
+func (worker *Worker) acquireArmedGenerate(ctx context.Context, contextID string) error {
+	for {
+		worker.genRouteMu.Lock()
+		if worker.directGen[contextID] == 0 {
+			if worker.armedGen == nil {
+				worker.armedGen = make(map[string]bool)
+			}
+			worker.armedGen[contextID] = true
+			worker.genRouteMu.Unlock()
+			return nil
+		}
+		if worker.genRouteChanged == nil {
+			worker.genRouteChanged = make(chan struct{})
+		}
+		changed := worker.genRouteChanged
+		worker.genRouteMu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (worker *Worker) releaseArmedGenerate(contextID string) {
+	worker.genRouteMu.Lock()
+	if worker.armedGen[contextID] {
+		delete(worker.armedGen, contextID)
+		worker.notifyGenRoute()
+	}
+	worker.genRouteMu.Unlock()
+}
+
+// enterDirectGenerate 等待标签页上在途的界面 Generate 发出后登记 SendProtected(GenerateContent)
+// 与主窗口桥的 directAllowed 同步增减计数，返回幂等释放函数
+func (worker *Worker) enterDirectGenerate(ctx context.Context, contextID string) (func(), error) {
+	for {
+		worker.genRouteMu.Lock()
+		if !worker.armedGen[contextID] {
+			if worker.directGen == nil {
+				worker.directGen = make(map[string]int)
+			}
+			worker.directGen[contextID]++
+			worker.genRouteMu.Unlock()
+			break
+		}
+		if worker.genRouteChanged == nil {
+			worker.genRouteChanged = make(chan struct{})
+		}
+		changed := worker.genRouteChanged
+		worker.genRouteMu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	worker.bridgeDirectMu.Lock()
+	worker.mu.Lock()
+	ready := worker.chromeBridgeReady
+	worker.mu.Unlock()
+	if ready {
+		allowCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := worker.chromeCallFunction(allowCtx, chromeBridgeAllowDirectFunction, contextID)
+		cancel()
+		if err != nil {
+			worker.bridgeDirectMu.Unlock()
+			worker.genRouteMu.Lock()
+			if worker.directGen[contextID] <= 1 {
+				delete(worker.directGen, contextID)
+			} else {
+				worker.directGen[contextID]--
+			}
+			worker.notifyGenRoute()
+			worker.genRouteMu.Unlock()
+			return nil, err
+		}
+	}
+	worker.bridgeDirectMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			worker.bridgeDirectMu.Lock()
+			worker.mu.Lock()
+			ready := worker.chromeBridgeReady
+			worker.mu.Unlock()
+			if ready {
+				revokeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = worker.chromeCallFunction(revokeCtx, chromeBridgeRevokeDirectFunction, contextID)
+				cancel()
+			}
+			worker.genRouteMu.Lock()
+			if worker.directGen[contextID] <= 1 {
+				delete(worker.directGen, contextID)
+			} else {
+				worker.directGen[contextID]--
+			}
+			worker.notifyGenRoute()
+			worker.genRouteMu.Unlock()
+			worker.bridgeDirectMu.Unlock()
+		})
+	}, nil
+}
+
+// countTokensRewriteWindow 是未切 UI 模型时在浏览器桥内保留伴随 CountTokens 模型改写的有效期
+const countTokensRewriteWindow = 2 * time.Minute
+
+// generateSession 管理单轮界面 Generate 的 proof 通道、正文替换交付与流接收通道
+type generateSession struct {
+	worker          *Worker
+	tab             *chatTab
+	requestID       string
+	proofChannelID  string
+	streamChannelID string
+	proofChannel    *bidiChannel
+	streamChannel   *bidiChannel
+	sentAck         chan string
+	targetModel     string
+	turn            GenerateTurn
+
+	proofCancel context.CancelFunc
+	sentCh      chan protectedMessage
+	delivering  atomic.Bool
+
+	mu          sync.Mutex
+	bridgeArmed bool
+}
+
+func newGenerateSession(worker *Worker, tab *chatTab, requestID string, turn GenerateTurn) (*generateSession, error) {
+	proofChannelID := requestID + ":proof"
+	proofChannel, err := worker.client.openChannel(proofChannelID)
 	if err != nil {
 		return nil, err
 	}
-	model := generateModel(turn.Body)
+	bridge := worker.openBridgeStream(requestID)
+	proofCtx, proofCancel := context.WithCancel(context.Background())
+	session := &generateSession{
+		worker:          worker,
+		tab:             tab,
+		requestID:       requestID,
+		proofChannelID:  proofChannelID,
+		streamChannelID: requestID,
+		proofChannel:    proofChannel,
+		streamChannel:   bridge.channel,
+		sentAck:         bridge.sentAck,
+		targetModel:     generateModel(turn.Body),
+		turn:            turn,
+		proofCancel:     proofCancel,
+		sentCh:          make(chan protectedMessage, 1),
+	}
+	go func() {
+		failSent := func(msg protectedMessage) {
+			session.unwatchResponse()
+			select {
+			case session.sentCh <- msg:
+			default:
+			}
+		}
+		msg, err := readProtectedMessage(proofCtx, proofChannel)
+		if err != nil {
+			if proofCtx.Err() == nil {
+				failSent(protectedMessage{Error: err.Error()})
+			}
+			return
+		}
+		if msg.Error != "" {
+			failSent(msg)
+			return
+		}
+		encodedProof, marshalErr := json.Marshal(msg.Proof)
+		if marshalErr != nil {
+			failSent(protectedMessage{Error: fmt.Sprintf("编码 proof 失败: %v", marshalErr)})
+			return
+		}
+		head := session.turn.Body[:session.turn.ProofStart]
+		tail := session.turn.Body[session.turn.ProofEnd:]
+		replaced := make([]byte, 0, len(head)+len(encodedProof)+len(tail))
+		replaced = append(replaced, head...)
+		replaced = append(replaced, encodedProof...)
+		replaced = append(replaced, tail...)
+		b64 := base64.StdEncoding.EncodeToString(replaced)
+		session.delivering.Store(true)
+		deliverCtx, cancelDeliver := context.WithTimeout(proofCtx, 10*time.Second)
+		res, deliverErr := worker.chromeCallFunction(deliverCtx, chromeBridgeDeliverBodyFunction, session.streamChannelID, b64)
+		cancelDeliver()
+		if deliverErr != nil {
+			if proofCtx.Err() == nil {
+				failSent(protectedMessage{Error: fmt.Sprintf("交付替换正文失败: %v", deliverErr)})
+			}
+			return
+		}
+		status, _ := res["value"].(string)
+		switch status {
+		case "canceled":
+			return
+		case "missing":
+			failSent(protectedMessage{Error: "浏览器流式响应桥未安装"})
+			return
+		case "resumed":
+			msg.Sent = true
+			select {
+			case session.sentCh <- msg:
+			default:
+			}
+			return
+		}
+		select {
+		case ackErr := <-session.sentAck:
+			if ackErr != "" {
+				failSent(protectedMessage{Error: ackErr})
+				return
+			}
+			msg.Sent = true
+			select {
+			case session.sentCh <- msg:
+			default:
+			}
+		case <-proofCtx.Done():
+		}
+	}()
+	return session, nil
+}
+
+// unwatchResponse 清理浏览器主窗口流式桥中本轮登记的上下文监听、挂起请求与活动流
+func (session *generateSession) unwatchResponse() {
+	session.mu.Lock()
+	armed := session.bridgeArmed
+	session.bridgeArmed = false
+	session.mu.Unlock()
+	if !armed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = session.worker.chromeCallFunction(ctx, chromeBridgeUnarmFunction, session.tab.contextID, session.streamChannelID)
+	session.worker.releaseArmedGenerate(session.tab.contextID)
+}
+
+func (session *generateSession) abort() {
+	session.proofCancel()
+	session.worker.client.closeChannel(session.proofChannelID)
+	session.worker.closeBridgeStream(session.streamChannelID)
+	session.unwatchResponse()
+}
+
+func (session *generateSession) closeProof() {
+	session.proofCancel()
+	session.worker.client.closeChannel(session.proofChannelID)
+}
+
+// generateResponseBody 读取浏览器主窗口界面层流式转发的明文响应正文，检测函数调用标记并在关闭时释放标签页与延迟降帧
+type generateResponseBody struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	session *generateSession
+	stop    func() error
+	release func(completed, call bool)
+	call    bool
+	tail    []byte
+
+	// mu 保护 call、tail 与其后各字段
+	mu        sync.Mutex
+	buffer    []byte
+	done      bool
+	completed bool
+	closed    bool
+}
+
+func (body *generateResponseBody) Read(target []byte) (int, error) {
+	body.mu.Lock()
+	defer body.mu.Unlock()
+	if body.closed {
+		return 0, io.ErrClosedPipe
+	}
+	for len(body.buffer) == 0 && !body.done {
+		value, err := body.session.streamChannel.next(body.ctx)
+		if err := body.ctx.Err(); err != nil {
+			return 0, err
+		}
+		if err != nil {
+			body.done = true
+			body.session.unwatchResponse()
+			body.session.worker.closeBridgeStream(body.session.streamChannelID)
+			return 0, err
+		}
+		if !strings.HasPrefix(value, "{") {
+			start := len(body.buffer)
+			body.buffer, err = base64.StdEncoding.AppendDecode(body.buffer, []byte(value))
+			if err != nil {
+				return 0, fmt.Errorf("解码浏览器响应块: %w", err)
+			}
+			if !body.call {
+				window := append(body.tail, body.buffer[start:]...)
+				body.call = bytes.Contains(window, FunctionCallMarker)
+				body.tail = window[max(len(window)-len(FunctionCallMarker)+1, 0):]
+			}
+			continue
+		}
+		var message protectedMessage
+		if err := json.Unmarshal([]byte(value), &message); err != nil {
+			return 0, fmt.Errorf("解析浏览器响应消息: %w", err)
+		}
+		if message.Error != "" || message.Done {
+			body.done = true
+			body.completed = message.Done && message.Error == ""
+			body.session.worker.closeBridgeStream(body.session.streamChannelID)
+		}
+		if message.Error != "" {
+			return 0, errors.New(message.Error)
+		}
+	}
+	if len(body.buffer) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(target, body.buffer)
+	body.buffer = body.buffer[n:]
+	if len(body.buffer) == 0 {
+		body.buffer = nil
+	}
+	return n, nil
+}
+
+func (body *generateResponseBody) Close() error {
+	body.cancel()
+	body.mu.Lock()
+	if body.closed {
+		body.mu.Unlock()
+		return nil
+	}
+	body.closed = true
+	done, completed, call := body.done, body.completed, body.call
+	body.mu.Unlock()
+	if body.release != nil {
+		defer body.release(completed, call)
+	}
+	if done {
+		return nil
+	}
+	body.session.unwatchResponse()
+	body.session.worker.closeBridgeStream(body.session.streamChannelID)
+	if body.stop != nil {
+		return body.stop()
+	}
+	return nil
+}
+
+const generateCancelFunction = `(page, id) => page.requests?.get(id)?.cancel()`
+
+// Generate 在标签页界面运行一轮 GenerateContent
+// 页面应用自己取 proof、构造请求头并发出请求，发送时正文换成 turn 的正文
+// 最后一个 user 轮次是函数结果时，在最后一轮是其所回应函数调用的标签页中运行
+// 一轮成功完成后在后台新开对话，回答为函数调用时留在当前对话；上游返回错误时下一轮在当前对话中继续
+// 全部标签页都在运行对话时在新标签页中载入官网页面
+func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (*ProtectedResponse, error) {
+	var err error
+	contents := turn.Contents
+	if len(contents) == 0 {
+		contents, err = generateContents(turn.Body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	prompt, ok := GeneratePrompt(turn.Body)
 	if !ok && turn.Result == "" {
-		return nil, errors.New("GenerateContent 最后一个轮次不是带文本或函数结果的 user 轮次")
+		if GenerateAttachments(turn.Body) == 0 {
+			return nil, errors.New("GenerateContent 最后一个轮次不是带文本、附件或函数结果的 user 轮次")
+		}
+		prompt = "."
 	}
 	lockStarted := time.Now()
 	turn.report(StepAcquireTab)
 	acquireCtx, cancel := context.WithTimeout(ctx, chatAcquireTimeout)
 	defer cancel()
 	var tab *chatTab
+	model := generateModel(turn.Body)
 	if turn.Result != "" {
 		tab, err = worker.acquireFunctionChat(model, contents)
 	} else {
@@ -458,27 +1543,35 @@ func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (*Protect
 		return nil, err
 	}
 	prooftime.Observe(ctx, prooftime.Lock, time.Since(lockStarted))
-	response, err := worker.generate(ctx, tab, unboost, turn, model, contents, prompt)
+	response, err := worker.generate(ctx, tab, unboost, turn, contents, prompt)
 	if err != nil {
 		worker.releaseChat(tab, false)
 	}
 	return response, err
 }
 
-// generate 在已取得并提高了刷新帧率的标签页上运行一轮对话并等待响应头，界面输入结束或失败时调用 unboost
-func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func(), turn GenerateTurn, model string, contents []json.RawMessage, prompt string) (*ProtectedResponse, error) {
-	client := worker.client
+// generate 在已取得并提高了刷新帧率的标签页上运行一轮对话并等待响应头，失败时立即调用 unboost，成功后推迟至响应结束 responseUnboostDelay 后再降帧率
+func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func(), turn GenerateTurn, contents []json.RawMessage, prompt string) (*ProtectedResponse, error) {
 	requestID := rand.Text()
-	channel, err := client.openChannel(requestID)
+	session, err := newGenerateSession(worker, tab, requestID, turn)
 	if err != nil {
 		unboost()
 		return nil, fmt.Errorf("界面运行 GenerateContent: %w", err)
 	}
+	tab.activeGen.Store(session)
 	inputStarted := time.Now()
+	if err := worker.acquireArmedGenerate(ctx, tab.contextID); err != nil {
+		tab.activeGen.CompareAndSwap(session, nil)
+		unboost()
+		session.abort()
+		return nil, fmt.Errorf("界面运行 GenerateContent: %w", err)
+	}
 	turn.report(StepLockInput)
 	if err := worker.lockInputWithin(ctx, inputLockTimeout); err != nil {
+		tab.activeGen.CompareAndSwap(session, nil)
 		unboost()
-		client.closeChannel(requestID)
+		session.abort()
+		worker.releaseArmedGenerate(tab.contextID)
 		if ctx.Err() == nil {
 			err = stepTimeout(StepLockInput, inputLockTimeout)
 		}
@@ -488,52 +1581,68 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 	prooftime.Observe(ctx, prooftime.Lock, locked.Sub(inputStarted))
 	turned := make(chan error, 1)
 	go func() {
-		defer worker.inputMu.Unlock()
-		turnCtx, cancel := context.WithTimeoutCause(ctx, turnInputTimeout, errTurnInputTimeout)
+		defer worker.unlockInput()
+		// input 是界面操作使用的上下文，只在 turnInputTimeout 到期时结束；turnCtx 是它的子上下文，另随 ctx 结束
+		input, cancelInput := context.WithTimeoutCause(context.WithoutCancel(ctx), turnInputTimeout, errTurnInputTimeout)
+		turnCtx, cancelTurn := context.WithCancelCause(input)
+		stop := context.AfterFunc(ctx, func() { cancelTurn(context.Cause(ctx)) })
 		current := StepSelectTab
-		err := worker.startTurn(turnCtx, tab, turn, model, contents, prompt, requestID, func(step GenerateStep) {
+		err := worker.startTurn(turnCtx, input, tab, turn, contents, prompt, requestID, func(step GenerateStep) {
 			current = step
 			turn.report(step)
 		})
-		if err != nil && context.Cause(turnCtx) == errTurnInputTimeout {
+		if err != nil && context.Cause(input) == errTurnInputTimeout {
 			err = fmt.Errorf("%w: %w", stepTimeout(current, turnInputTimeout), err)
 		}
-		cancel()
+		stop()
+		cancelTurn(nil)
+		cancelInput()
 		turned <- err
 	}()
-	sent, err := worker.waitSent(ctx, tab, turn, requestID, channel, turned)
-	unboost()
+	sent, err := worker.waitSent(ctx, tab, turn, requestID, session.sentCh, turned)
 	if err != nil {
+		tab.activeGen.CompareAndSwap(session, nil)
 		worker.mu.Lock()
 		tab.dirty = true
 		tab.contents = nil
-		tab.model = ""
+		tab.chatModel = ""
+		tab.rerunContents = nil
 		worker.mu.Unlock()
+		unboost()
+		session.abort()
+		worker.releaseArmedGenerate(tab.contextID)
 		prooftime.Observe(ctx, prooftime.Interaction, time.Since(locked))
-		return nil, worker.abandonProtectedRequest(ctx, tab.contextID, tab.page, requestID, err)
+		abandonErr := worker.abandonProtectedRequest(ctx, tab.contextID, tab.page, requestID, err)
+		if session.delivering.Load() {
+			return nil, errors.Join(abandonErr, worker.stopTurn(tab))
+		}
+		return nil, abandonErr
 	}
+	tab.activeGen.CompareAndSwap(session, nil)
+	worker.releaseArmedGenerate(tab.contextID)
+	session.closeProof()
 	turn.report(StepSent)
 	sent.observe(ctx, locked)
+	model := generateModel(turn.Body)
 	worker.mu.Lock()
-	tab.model = ""
 	tab.contents = nil
+	tab.chatModel = ""
+	tab.rerunContents = nil
 	tab.unsent = false
+	tab.awaitingFunctionUntil = time.Time{}
 	worker.mu.Unlock()
-	status, header, err := readResponseHead(ctx, channel)
+	status, header, err := readResponseHead(ctx, session.streamChannel)
 	if err != nil {
 		worker.mu.Lock()
 		tab.dirty = true
-		tab.contents = nil
-		tab.model = ""
 		worker.mu.Unlock()
-		client.closeChannel(requestID)
+		unboost()
+		session.abort()
 		return nil, errors.Join(err, worker.stopTurn(tab))
 	}
 	if status != http.StatusOK {
 		worker.mu.Lock()
 		tab.dirty = true
-		tab.contents = nil
-		tab.model = ""
 		worker.mu.Unlock()
 	}
 	bodyCtx, cancelBody := context.WithCancel(ctx)
@@ -541,41 +1650,47 @@ func (worker *Worker) generate(ctx context.Context, tab *chatTab, unboost func()
 		StatusCode: status,
 		Header:     header,
 		Proof:      sent.Proof,
-		Body: &protectedResponseBody{
-			ctx: bodyCtx, cancel: cancelBody, worker: worker, contextID: tab.contextID, page: tab.page, requestID: requestID, channel: channel,
+		Body: &generateResponseBody{
+			ctx: bodyCtx, cancel: cancelBody, session: session,
 			stop: func() error { return worker.stopTurn(tab) },
 			release: func(completed, call bool) {
 				ok := completed && status == http.StatusOK
 				worker.mu.Lock()
 				if ok {
-					tab.model = model
 					tab.contents = contents
+					tab.chatModel = model
 					tab.dirty = false
+					tab.rerunContents = nil
+					if call {
+						tab.awaitingFunctionUntil = time.Now().Add(functionTabReserveDuration)
+					} else {
+						tab.awaitingFunctionUntil = time.Time{}
+					}
 				} else {
 					tab.dirty = true
 					tab.contents = nil
-					tab.model = ""
+					tab.chatModel = ""
+					if status == http.StatusOK && !completed {
+						tab.rerunContents = contents
+					} else {
+						tab.rerunContents = nil
+					}
+					tab.awaitingFunctionUntil = time.Time{}
 				}
 				worker.mu.Unlock()
 				worker.releaseChat(tab, ok && !call)
+				worker.unboostAfter(unboost, responseUnboostDelay)
 			},
 		},
 	}, nil
 }
 
-// errTurnInputTimeout 是一轮界面输入超过 turnInputTimeout 时输入上下文的结束原因
 var errTurnInputTimeout = errors.New("界面输入超时")
 
-// startTurn 在标签页上关闭页面启动后出现的已知弹层，完成本轮的界面输入（输入框没有焦点时先点击输入框；函数结果在最后一轮的函数调用块中输入并提交），安装一次性钩子后点击 Run 或 Rerun，进入每个界面步骤时调用 step；调用方持有 inputMu
-func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn GenerateTurn, model string, contents []json.RawMessage, prompt string, requestID string, step func(GenerateStep)) error {
+// startTurn 在已持有 inputMu 的前提下完成单轮界面操作：关闭已知弹层、按需新开对话与粘贴提示词（或提交函数结果），
+// 安装钩子后以可信指针点击 Run 或 Rerun；input 控制不可中断的单步界面操作，ctx 取消只在步骤间生效
+func (worker *Worker) startTurn(ctx, input context.Context, tab *chatTab, turn GenerateTurn, contents []json.RawMessage, prompt string, requestID string, step func(GenerateStep)) error {
 	client := worker.client
-	// input 是界面操作使用的上下文：ctx 被取消只在两次操作之间生效，页面不会停在确认弹窗等操作中途；ctx 的期限照常约束每个操作
-	input := context.WithoutCancel(ctx)
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		input, cancel = context.WithDeadline(input, deadline)
-		defer cancel()
-	}
 	step(StepSelectTab)
 	if err := worker.selectChat(input, tab); err != nil {
 		return err
@@ -583,21 +1698,34 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 	if err := client.waitFor(ctx, tab.contextID, `!`+generationRunningExpression, 15*time.Second); err != nil {
 		return fmt.Errorf("等待上一轮生成结束: %w", err)
 	}
-	if _, err := dismissKnownOverlays(input, client, tab.contextID); err != nil {
+	dismissed, err := dismissKnownOverlays(input, client, tab.contextID)
+	if err != nil {
 		return err
 	}
+	model := generateModel(turn.Body)
 	worker.mu.Lock()
-	previousEmpty := len(tab.contents) == 0
+	previous := tab.contents
+	previousModel := tab.effectiveChatModel()
+	rerunPrevious := tab.rerunContents
 	dirty := tab.dirty
-	action := nextTabAction(tab.model, tab.contents, model, contents)
-	if tab.unsent && action == chatRerun {
+	unsent := tab.unsent
+	action := nextTabAction(previousModel, previous, model, contents)
+	hovered := tab.runHovered && dismissed == 0
+	tab.runHovered = false
+	if unsent && action == chatRerun {
 		action = chatNew
 	}
 	worker.mu.Unlock()
 	if turn.Result != "" {
 		return worker.submitResult(ctx, input, tab, turn, requestID, step)
 	}
-	if dirty || previousEmpty || action == chatNew {
+	if action == chatContinue && previous == nil && !unsent && rerunPrevious != nil && nextTabAction(previousModel, rerunPrevious, model, contents) == chatRerun {
+		if hasRerun, err := client.evaluateBool(ctx, tab.contextID, `Boolean(document.querySelector('`+rerunButtonSelector+`'))`); err == nil && hasRerun {
+			action = chatRerun
+			dirty = false
+		}
+	}
+	if action != chatRerun && (dirty || previous == nil || action == chatNew) {
 		empty, err := client.evaluateBool(input, tab.contextID, chatEmptyExpression)
 		if err != nil {
 			return fmt.Errorf("检查官网对话轮次是否为空: %w", err)
@@ -606,7 +1734,8 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 			worker.mu.Lock()
 			tab.dirty = false
 			tab.contents = nil
-			tab.model = ""
+			tab.chatModel = ""
+			tab.rerunContents = nil
 			worker.mu.Unlock()
 			action = chatContinue
 		} else {
@@ -614,6 +1743,7 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 		}
 	}
 	if action == chatNew {
+		hovered = false
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -621,6 +1751,11 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 		if err := worker.newChat(input, tab); err != nil {
 			return err
 		}
+	}
+	if model != "" {
+		worker.mu.Lock()
+		tab.desiredModel = model
+		worker.mu.Unlock()
 	}
 	if action != chatRerun {
 		if err := ctx.Err(); err != nil {
@@ -632,11 +1767,11 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 			return fmt.Errorf("检查官网输入框焦点: %w", err)
 		}
 		if focused["value"] != true {
+			hovered = false
 			if err := worker.click(input, tab.contextID, promptBoxSelector, "", "官网输入框", pointerMoveDuration); err != nil {
 				return err
 			}
-			// 鼠标点击输入框后切到左手按 Ctrl+V 的生理微停顿（65~130ms）
-			if err := waitContext(ctx, time.Duration(65+mathrand.IntN(65))*time.Millisecond); err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
@@ -645,20 +1780,16 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 		tab.unsent = true
 		worker.mu.Unlock()
 		if unsent {
-			if err := pressKeys(input, client, tab.contextID, shortcutKeyActions("a")); err != nil {
+			if err := pressKeys(input, client, tab.contextID, selectAllKeyActions(client.rhythmFor(tab.contextID).Sample())); err != nil {
 				return fmt.Errorf("全选官网输入框中未发出的输入: %w", err)
 			}
 		}
-		if err := pastePrompt(input, client, tab.contextID, promptHead(prompt)); err != nil {
+		if err := pastePrompt(input, client, tab.contextID, promptHead(normalizePromptForPaste(prompt))); err != nil {
 			return err
 		}
 		step(StepWaitRunnable)
 		if err := worker.waitRunnable(ctx, tab); err != nil {
 			return fmt.Errorf("等待官网 Run 按钮启用: %w", err)
-		}
-		// 左手松开 Ctrl+V 后切回右手移动鼠标去点 Run 按钮的手眼协调停顿（110~230ms）
-		if err := waitContext(ctx, time.Duration(110+mathrand.IntN(120))*time.Millisecond); err != nil {
-			return err
 		}
 	}
 	if err := worker.arm(ctx, tab, turn, requestID); err != nil {
@@ -672,14 +1803,19 @@ func (worker *Worker) startTurn(ctx context.Context, tab *chatTab, turn Generate
 		if err := client.waitFor(ctx, tab.contextID, `Boolean(document.querySelector('`+rerunButtonSelector+`'))`, 5*time.Second); err != nil {
 			return fmt.Errorf("等待官网 Rerun 按钮: %w", err)
 		}
-		return worker.clickArmed(ctx, tab, requestID, rerunButtonSelector, "官网 Rerun 按钮", pointerMoveDuration)
+		return worker.clickArmed(ctx, tab, requestID, rerunButtonSelector, "官网 Rerun 按钮", rerunMoveDuration(client.rhythmFor(tab.contextID).Sample()))
 	}
 	step(StepClickRun)
-	return worker.clickArmed(ctx, tab, requestID, runButtonSelector, "官网 Run 按钮", pointerMoveDuration)
+	return worker.clickArmedAt(ctx, tab, requestID, runButtonSelector, "官网 Run 按钮", hovered, pointerMoveDuration)
 }
 
-// clickArmed 以可信指针用 move 毫秒移到已安装一次性钩子的标签页上 selector 匹配的可见按钮并点击，name 为错误中的按钮名；ctx 在点击前结束时不点击，点击期间结束时让页面拦下还没有按下的这次点击，两种情况都返回 ctx 的错误
 func (worker *Worker) clickArmed(ctx context.Context, tab *chatTab, requestID, selector, name string, move int) error {
+	return worker.clickArmedAt(ctx, tab, requestID, selector, name, false, move)
+}
+
+// clickArmedAt 在已安装钩子的标签页上点击目标按钮；hovered 为真且指针仍在按钮可见矩形内时原地点击，否则沿微弧移动 move 毫秒后点击
+// ctx 在点击前已结束时不点击；点击期间结束时通知页面拦截未落下的点击并返回 ctx 错误
+func (worker *Worker) clickArmedAt(ctx context.Context, tab *chatTab, requestID, selector, name string, hovered bool, move int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -693,7 +1829,13 @@ func (worker *Worker) clickArmed(ctx context.Context, tab *chatTab, requestID, s
 			cancelErr = fmt.Errorf("让页面拦下点击%s: %w", name, err)
 		}
 	})
-	err := worker.click(context.WithoutCancel(ctx), tab.contextID, selector, "", name, move)
+	clickCtx := context.WithoutCancel(ctx)
+	var err error
+	if hovered {
+		err = worker.clickHovered(clickCtx, tab.contextID, selector, "", name, move)
+	} else {
+		err = worker.click(clickCtx, tab.contextID, selector, "", name, move)
+	}
 	if !stop() {
 		<-canceled
 		return errors.Join(err, ctx.Err(), cancelErr)
@@ -701,21 +1843,303 @@ func (worker *Worker) clickArmed(ctx context.Context, tab *chatTab, requestID, s
 	return err
 }
 
-// arm 在标签页上为下一次 Run 或提交安装 generateArmFunction 一次性钩子
+// arm 在已占有标签页 GenerateContent 路由槽的前提下并行安装页面钩子与主窗口流式桥监听
+// 当目标模型与页面当前模型不一致时，同步登记伴随 CountTokens 的模型改写规则
 func (worker *Worker) arm(ctx context.Context, tab *chatTab, turn GenerateTurn, requestID string) error {
-	head, tail := string(turn.Body[:turn.ProofStart]), string(turn.Body[turn.ProofEnd:])
-	if _, err := worker.client.callFunction(ctx, tab.contextID, generateArmFunction, tab.page, requestID, turn.Digest, head, tail, bidiChannelArgument(requestID)); err != nil {
-		return fmt.Errorf("安装界面运行钩子: %w", err)
+	session := tab.activeGen.Load()
+	if session == nil {
+		return errors.New("安装界面运行钩子: 缺少活动会话")
+	}
+	if err := worker.ensureChromeStreamBridge(ctx); err != nil {
+		return err
+	}
+	worker.mu.Lock()
+	needCountRewrite := session.targetModel != "" && tab.model != session.targetModel
+	worker.mu.Unlock()
+	countModel := ""
+	countTTL := 0
+	if needCountRewrite {
+		countModel = session.targetModel
+		countTTL = int(countTokensRewriteWindow.Milliseconds())
+	}
+	session.mu.Lock()
+	session.bridgeArmed = true
+	session.mu.Unlock()
+	tasks := []func() error{
+		func() error {
+			if _, err := worker.chromeCallFunction(ctx, chromeBridgeArmFunction, tab.contextID, session.streamChannelID, countModel, countTTL); err != nil {
+				return fmt.Errorf("登记浏览器流式响应监听: %w", err)
+			}
+			return nil
+		},
+		func() error {
+			if _, err := worker.client.callFunction(ctx, tab.contextID, generateArmFunction, tab.page, requestID, turn.Digest, bidiChannelArgument(session.proofChannelID)); err != nil {
+				return fmt.Errorf("安装界面运行钩子: %w", err)
+			}
+			return nil
+		},
+	}
+	if err := parallel(tasks...); err != nil {
+		session.unwatchResponse()
+		return err
 	}
 	return nil
 }
 
-// selectAllKeyActions 是在有焦点的输入框按 Ctrl+A 全选的可信键盘动作
-var selectAllKeyActions = []map[string]any{
-	{"type": "keyDown", "value": "\uE009"}, {"type": "pause", "duration": 25},
-	{"type": "keyDown", "value": "a"}, {"type": "pause", "duration": 25}, {"type": "pause", "duration": 70},
-	{"type": "keyUp", "value": "a"}, {"type": "pause", "duration": 25},
-	{"type": "keyUp", "value": "\uE009"},
+const (
+	modelSelectorCardSelector = "button.model-selector-card"
+	// modelSelectorAllTabSelector 是模型选择面板中的分类页签按钮（VE 274388）
+	modelSelectorAllTabSelector      = `button[jslog*="274388"]`
+	modelSelectorSearchInputSelector = `.cdk-overlay-pane input, [role="dialog"] input, ms-model-selector-v3 input, ms-model-selector input, input[aria-label="Search"]`
+	runSettingsToggleSelector        = `button[aria-label="Toggle run settings panel"]`
+	runSettingsCloseSelector         = `button[aria-label="Close run settings panel"]`
+)
+
+// coldPrepareDelay 为标签页首次就绪后立即安排预装常驻拦截与预悬停 Run 的延迟（不打开模态抽屉）
+var coldPrepareDelay = 50 * time.Millisecond
+
+// idleModelSwitchDelay 为响应结束后页面确实静置无紧随请求再启动后台切模型抽屉的空闲时长，避免在连续对话间隔中打开抽屉被新请求打断
+var idleModelSwitchDelay = 5 * time.Second
+
+// modelPanelSlidInExpression 判断模型选择抽屉已完全滑入视口水平范围（贴右边界时 r.right == innerWidth）
+// 无外层抽屉容器的最小页面回退检查可见模型行
+const modelPanelSlidInExpression = `(() => {
+  const vis = el => el.checkVisibility({visibilityProperty: true});
+  const inX = el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= window.innerWidth + 1;
+  };
+  const panels = [...document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], ms-model-selector-v3, ms-model-selector')].filter(el => vis(el) && el.querySelector('button.content-button, button[jslog*="274388"], input'));
+  if (panels.length > 0) return panels.some(inX);
+  const btns = [...document.querySelectorAll('button.content-button')].filter(vis);
+  return btns.length > 0 && btns.some(inX);
+})()`
+
+const modelPanelClosedExpression = `![
+  ...document.querySelectorAll('button.content-button'),
+  ...document.querySelectorAll('.cdk-overlay-pane input, [role="dialog"] input, ms-model-selector-v3 input, ms-model-selector input'),
+].some(node => node.checkVisibility({visibilityProperty: true}))`
+
+// locateModelRowFunction 在模型选择面板可见行中匹配 modelID，滚入视口并确认未被遮挡后返回可见矩形与状态 JSON
+const locateModelRowFunction = `(modelID) => {
+  const visible = el => el.checkVisibility({visibilityProperty: true});
+  const rows = [...document.querySelectorAll('button.content-button')].filter(visible);
+  const match = rows.find(row => {
+    const sub = row.querySelector('.model-subtitle')?.textContent.trim();
+    if (sub) return sub === modelID;
+    if (row.getAttribute('data-model-id') === modelID) return true;
+    return row.textContent.trim().split(/\s+/).includes(modelID);
+  });
+  if (!match) return JSON.stringify({status: 'missing', rows: rows.length});
+  const clickable = el => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (r.left < 0 || r.top < 0 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1) return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return Boolean(hit && (hit === el || el.contains(hit)));
+  };
+  match.scrollIntoView({block: 'center', inline: 'nearest'});
+  if (!clickable(match)) match.scrollIntoView({block: 'end', inline: 'nearest'});
+  if (!clickable(match)) return JSON.stringify({status: 'offscreen'});
+  const box = match.getBoundingClientRect();
+  const vw = window.innerWidth || Math.ceil(box.right);
+  const vh = window.innerHeight || Math.ceil(box.bottom);
+  const left = Math.max(0, box.left);
+  const top = Math.max(0, box.top);
+  const right = Math.min(vw, box.right);
+  const bottom = Math.min(vh, box.bottom);
+  return JSON.stringify({status: 'found', left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top), vw, vh});
+}`
+
+type modelRowLocation struct {
+	Status string `json:"status"`
+	pointerRect
+}
+
+func locateModelRow(ctx context.Context, client *bidiClient, contextID, modelID string) (modelRowLocation, error) {
+	raw, err := client.callFunctionString(ctx, contextID, locateModelRowFunction, modelID)
+	if err != nil {
+		return modelRowLocation{}, err
+	}
+	var loc modelRowLocation
+	if err := json.Unmarshal([]byte(raw), &loc); err != nil {
+		return modelRowLocation{}, err
+	}
+	return loc, nil
+}
+
+// modelAllTabLabelPattern 返回匹配模型选择面板中 All/全部 分类按钮文字的正则（官网首位按钮可能是 "4" 等专题分类）
+func modelAllTabLabelPattern() string {
+	labels := map[string]string{
+		"en": "All", "zh-CN": "全部", "ja": "すべて|全て", "fr": "Tous", "de": "Alle", "es": "Todos",
+	}
+	return "^(" + labels["en"] + "|" + labels["zh-CN"] + "|" + labels["ja"] + "|" + labels["fr"] + "|" + labels["de"] + "|" + labels["es"] + ")$"
+}
+
+// switchModel 在页面空闲期经官网模型选择面板切换至 model，以对齐 2712 界面遥测与伴随 CountTokens
+// 先在当前列表查找，未命中时用抽屉搜索框或 All 分类筛选；仍未找到则按 Escape 关闭并记入 tab.unselectable
+func (worker *Worker) switchModel(ctx context.Context, tab *chatTab, model string) error {
+	wantID := shortModelName(model)
+	if wantID == "" {
+		return nil
+	}
+	worker.mu.Lock()
+	if tab.model == model || tab.unselectable[model] {
+		worker.mu.Unlock()
+		return nil
+	}
+	worker.mu.Unlock()
+	client := worker.client
+	currentModel := ""
+	if raw, evalErr := client.evaluateString(ctx, tab.contextID, pageSelectedModelExpression); evalErr == nil {
+		currentModel = fullModelName(raw)
+	}
+	if currentModel == model {
+		worker.mu.Lock()
+		tab.model = model
+		worker.mu.Unlock()
+		return nil
+	}
+	cardVisible, err := client.evaluateBool(ctx, tab.contextID, `[...document.querySelectorAll('`+modelSelectorCardSelector+`')].some(node => node.checkVisibility({visibilityProperty: true}))`)
+	if err != nil {
+		return err
+	}
+	openedDrawer := false
+	if !cardVisible {
+		worker.mu.Lock()
+		tab.runHovered = false
+		worker.mu.Unlock()
+		found, err := client.pointer(ctx, tab.contextID, runSettingsToggleSelector, "", true, pointerMoveDuration)
+		if err != nil || !found {
+			return err
+		}
+		openedDrawer = true
+		if err := client.waitFor(ctx, tab.contextID, `[...document.querySelectorAll('`+modelSelectorCardSelector+`')].some(node => { const r = node.getBoundingClientRect(); return node.checkVisibility({visibilityProperty: true}) && r.width > 0 && r.left >= 0 && r.right <= window.innerWidth + 1; })`, 3*time.Second); err != nil {
+			return err
+		}
+	}
+	panelOpen := false
+	usedSearch := false
+	closePanel := func() {
+		if !panelOpen {
+			return
+		}
+		panelOpen = false
+		canceled := ctx.Err() != nil
+		closeLimit, waitLimit := 2*time.Second, 1500*time.Millisecond
+		if canceled {
+			closeLimit, waitLimit = 400*time.Millisecond, 200*time.Millisecond
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), closeLimit)
+		defer cancel()
+		if usedSearch && !canceled {
+			_ = pressKeys(closeCtx, client, tab.contextID, selectAllKeyActions(client.rhythmFor(tab.contextID).Sample()))
+			_ = pressKeys(closeCtx, client, tab.contextID, []map[string]any{
+				{"type": "keyDown", "value": "\uE003"}, pause(client.rhythmFor(tab.contextID).Sample().Release), {"type": "keyUp", "value": "\uE003"},
+			})
+		}
+		_ = pressKeys(closeCtx, client, tab.contextID, []map[string]any{
+			{"type": "keyDown", "value": "\uE00C"}, pause(client.rhythmFor(tab.contextID).Sample().Release), {"type": "keyUp", "value": "\uE00C"},
+		})
+		_ = client.waitFor(closeCtx, tab.contextID, modelPanelClosedExpression, waitLimit)
+	}
+	defer func() {
+		closePanel()
+		if openedDrawer {
+			drawerLimit := 2 * time.Second
+			if ctx.Err() != nil {
+				drawerLimit = 400 * time.Millisecond
+			}
+			closeCtx, cancel := context.WithTimeout(context.Background(), drawerLimit)
+			defer cancel()
+			_, _ = client.pointer(closeCtx, tab.contextID, runSettingsCloseSelector, "", true, pointerMoveDuration)
+		}
+	}()
+	worker.mu.Lock()
+	tab.runHovered = false
+	worker.mu.Unlock()
+	if err := worker.click(ctx, tab.contextID, modelSelectorCardSelector, "", "官网模型选择卡片", pointerMoveDuration); err != nil {
+		return err
+	}
+	panelOpen = true
+	if err := client.waitFor(ctx, tab.contextID, modelPanelSlidInExpression, 2*time.Second); err != nil {
+		return fmt.Errorf("等待官网模型选择面板滑入视口: %w", err)
+	}
+	loc, err := locateModelRow(ctx, client, tab.contextID, wantID)
+	if err != nil {
+		return err
+	}
+	if loc.Status != "found" && loc.Status != "offscreen" {
+		searched := false
+		hasSearch, _ := client.evaluateBool(ctx, tab.contextID, `[...document.querySelectorAll('`+modelSelectorSearchInputSelector+`')].some(node => { const r = node.getBoundingClientRect(); return node.checkVisibility({visibilityProperty: true}) && r.width > 0 && r.left >= 0 && r.right <= window.innerWidth + 1; })`)
+		if hasSearch {
+			if found, clickErr := client.pointer(ctx, tab.contextID, modelSelectorSearchInputSelector, "", true, pointerMoveDuration); clickErr == nil && found {
+				_ = pressKeys(ctx, client, tab.contextID, selectAllKeyActions(client.rhythmFor(tab.contextID).Sample()))
+				if pasteErr := pasteText(ctx, client, tab.contextID, wantID, false); pasteErr == nil {
+					searched = true
+					usedSearch = true
+				}
+			}
+		}
+		if !searched {
+			clickedAll, err := client.pointer(ctx, tab.contextID, modelSelectorAllTabSelector, modelAllTabLabelPattern(), true, pointerMoveDuration)
+			if err != nil {
+				return err
+			}
+			if !clickedAll {
+				clickedAll, err = client.pointer(ctx, tab.contextID, modelSelectorAllTabSelector, "", true, pointerMoveDuration)
+				if err != nil {
+					return err
+				}
+			}
+			searched = clickedAll
+		}
+		if searched {
+			deadline := time.Now().Add(800 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				loc, err = locateModelRow(ctx, client, tab.contextID, wantID)
+				if err != nil || loc.Status == "found" || loc.Status == "offscreen" {
+					break
+				}
+				if err := waitContext(ctx, pagePollInterval); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if loc.Status != "found" {
+		closePanel()
+		worker.mu.Lock()
+		if tab.unselectable == nil {
+			tab.unselectable = make(map[string]bool)
+		}
+		tab.unselectable[model] = true
+		worker.mu.Unlock()
+		return nil
+	}
+	if err := client.pointerToRect(ctx, tab.contextID, loc.pointerRect, true, false, pointerMoveDuration); err != nil {
+		return fmt.Errorf("点击官网模型行 %s: %w", wantID, err)
+	}
+	if err := client.waitFor(ctx, tab.contextID, modelPanelClosedExpression, 2*time.Second); err != nil {
+		return fmt.Errorf("点击官网模型行 %s 后选择面板未关闭: %w", wantID, err)
+	}
+	panelOpen = false
+	worker.mu.Lock()
+	tab.model = model
+	worker.mu.Unlock()
+	return nil
+}
+
+func selectAllKeyActions(account rhythm.Rhythm) []map[string]any {
+	return []map[string]any{
+		{"type": "keyDown", "value": "\uE009"}, pause(account.Control),
+		{"type": "keyDown", "value": "a"}, pause(account.Key),
+		{"type": "keyUp", "value": "a"}, pause(account.Release),
+		{"type": "keyUp", "value": "\uE009"},
+	}
 }
 
 // promptFillLimit 是界面运行写入官网输入框的最多 UTF-16 码元数，与官网把更长的粘贴转为文本附件的长度相同；页面发出时正文整体换成服务的正文
@@ -761,11 +2185,11 @@ func (worker *Worker) waitRunnable(ctx context.Context, tab *chatTab) error {
 	}
 }
 
-// errInputEnded 表示本轮界面输入已经结束
 var errInputEnded = errors.New("界面输入已结束")
 
-// waitSent 等页面应用发出本轮 GenerateContent 并返回发出标记，turned 送出本轮界面输入的结果；页面在界面输入结束前发出时立即返回发出标记，没有提前发出时等界面输入结束后报告 StepWaitSent 并继续等待，输入失败时返回它的错误
-func (worker *Worker) waitSent(ctx context.Context, tab *chatTab, turn GenerateTurn, requestID string, channel *bidiChannel, turned <-chan error) (protectedMessage, error) {
+// waitSent 等待页面应用发出 GenerateContent 并返回发出标记，同时监听界面输入结果通道 turned
+// 若页面在输入协程收尾前已发出则直接返回；否则待输入结束后报告 StepWaitSent 并转入 waitStarted
+func (worker *Worker) waitSent(ctx context.Context, tab *chatTab, turn GenerateTurn, requestID string, sentCh <-chan protectedMessage, turned <-chan error) (protectedMessage, error) {
 	inputCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var inputErr error
@@ -775,57 +2199,61 @@ func (worker *Worker) waitSent(ctx context.Context, tab *chatTab, turn GenerateT
 		close(ended)
 		cancel(errInputEnded)
 	}()
-	message, err := readProtectedMessage(inputCtx, channel)
-	if err == nil {
+	select {
+	case message := <-sentCh:
 		sent, err := sentProof(message)
 		if err != nil {
 			<-ended
 			return protectedMessage{}, fmt.Errorf("等待页面应用发出 GenerateContent: %w", err)
 		}
 		return sent, nil
+	case <-inputCtx.Done():
 	}
 	<-ended
 	if inputErr != nil {
 		return protectedMessage{}, inputErr
 	}
 	if context.Cause(inputCtx) != errInputEnded {
-		return protectedMessage{}, fmt.Errorf("等待页面应用发出 GenerateContent: %w", err)
+		return protectedMessage{}, fmt.Errorf("等待页面应用发出 GenerateContent: %w", inputCtx.Err())
 	}
 	turn.report(StepWaitSent)
-	sent, err := worker.waitStarted(ctx, tab, requestID, channel)
+	sent, err := worker.waitStarted(ctx, tab, requestID, sentCh)
 	if err != nil {
 		return protectedMessage{}, fmt.Errorf("等待页面应用发出 GenerateContent: %w", err)
 	}
 	return sent, nil
 }
 
-// waitStarted 在界面输入结束后等页面应用发出本轮 GenerateContent 并返回发出标记；页面忙于处理时随之等待，开始运行后最多等 pageSendTimeout，点击后页面空闲时持续没有开始运行或弹出对话框时以页面给出的原因失败
-func (worker *Worker) waitStarted(ctx context.Context, tab *chatTab, requestID string, channel *bidiChannel) (protectedMessage, error) {
+// waitStarted 在界面输入结束后轮询页面状态并等待发出标记
+// 页面进入运行态后最多再等 pageSendTimeout；若弹出对话框或连续 runSettleChecks 次仍未运行则以页面原因失败
+func (worker *Worker) waitStarted(ctx context.Context, tab *chatTab, requestID string, sentCh <-chan protectedMessage) (protectedMessage, error) {
 	for checks := 1; ; checks++ {
-		pollCtx, cancel := context.WithTimeout(ctx, pagePollInterval)
-		message, err := readProtectedMessage(pollCtx, channel)
-		cancel()
-		if err != nil && (ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded)) {
-			return protectedMessage{}, err
-		}
-		if err == nil {
+		timer := time.NewTimer(pagePollInterval)
+		select {
+		case message := <-sentCh:
+			timer.Stop()
 			return sentProof(message)
+		case <-ctx.Done():
+			timer.Stop()
+			return protectedMessage{}, ctx.Err()
+		case <-timer.C:
 		}
 		state, err := readRunState(ctx, worker.client, tab.contextID, tab.page, requestID)
 		if err != nil {
 			return protectedMessage{}, err
 		}
 		if state.Started || state.Running {
-			sendCtx, cancel := context.WithTimeout(ctx, pageSendTimeout)
-			message, err := readProtectedMessage(sendCtx, channel)
-			cancel()
-			if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			sendTimer := time.NewTimer(pageSendTimeout)
+			select {
+			case message := <-sentCh:
+				sendTimer.Stop()
+				return sentProof(message)
+			case <-ctx.Done():
+				sendTimer.Stop()
+				return protectedMessage{}, ctx.Err()
+			case <-sendTimer.C:
 				return protectedMessage{}, fmt.Errorf("%w: 页面已开始运行，官网取 proof 的函数已调用=%t", stepTimeout(StepWaitSent, pageSendTimeout), state.Started)
 			}
-			if err != nil {
-				return protectedMessage{}, err
-			}
-			return sentProof(message)
 		}
 		if len(state.Dialogs) > 0 || checks == runSettleChecks {
 			return protectedMessage{}, fmt.Errorf("点击 Run 后页面没有开始运行: %s", state.reason())
@@ -833,7 +2261,6 @@ func (worker *Worker) waitStarted(ctx context.Context, tab *chatTab, requestID s
 	}
 }
 
-// sentProof 返回通道上第一条消息表示的发送结果，页面已发出 GenerateContent 时返回带 proof 与取 proof 分项耗时的发出标记
 func sentProof(message protectedMessage) (protectedMessage, error) {
 	if message.Error != "" {
 		return protectedMessage{}, errors.New(message.Error)
@@ -844,15 +2271,12 @@ func sentProof(message protectedMessage) (protectedMessage, error) {
 	return message, nil
 }
 
-// newChat 点击顶栏 New chat，在确认弹窗中丢弃当前对话，等页面清空并显示临时对话标识（若上一轮中断导致确认弹窗已打开则直接点击确认）
+// newChat 点击顶栏 New chat（若残留 Discard 确认框已可见则直接点击确认），等页面清空并显示临时对话标识
 func (worker *Worker) newChat(ctx context.Context, tab *chatTab) error {
 	client := worker.client
-	discard := fmt.Sprintf(`[...document.querySelectorAll('button')].some(node => node.checkVisibility({visibilityProperty: true}) && new RegExp(%q, 'i').test(node.innerText.trim()))`, discardButtonPattern)
-	dialogOpen, err := client.evaluateBool(ctx, tab.contextID, discard)
-	if err != nil {
-		return fmt.Errorf("检查官网新对话确认弹窗: %w", err)
-	}
-	if !dialogOpen {
+	discard := fmt.Sprintf(`[...document.querySelectorAll(%q)].some(node => node.checkVisibility({visibilityProperty: true}))`, discardButtonSelector)
+	alreadyConfirm, _ := client.evaluateBool(ctx, tab.contextID, discard)
+	if !alreadyConfirm {
 		if err := worker.click(ctx, tab.contextID, newChatButtonSelector, "", "官网 New chat 按钮", pointerMoveDuration); err != nil {
 			return err
 		}
@@ -860,7 +2284,7 @@ func (worker *Worker) newChat(ctx context.Context, tab *chatTab) error {
 			return fmt.Errorf("等待官网新对话确认: %w", err)
 		}
 	}
-	if err := worker.click(ctx, tab.contextID, "button", discardButtonPattern, "官网 Discard and continue 按钮", pointerMoveDuration); err != nil {
+	if err := worker.click(ctx, tab.contextID, discardButtonSelector, "", "官网 Discard and continue 按钮", pointerMoveDuration); err != nil {
 		return err
 	}
 	if err := client.waitFor(ctx, tab.contextID, chatEmptyExpression, 10*time.Second); err != nil {
@@ -870,20 +2294,22 @@ func (worker *Worker) newChat(ctx context.Context, tab *chatTab) error {
 		return fmt.Errorf("等待官网临时对话: %w", err)
 	}
 	worker.mu.Lock()
-	tab.model = ""
 	tab.contents = nil
+	tab.chatModel = ""
 	tab.dirty = false
+	tab.rerunContents = nil
 	tab.unsent = false
+	tab.awaitingFunctionUntil = time.Time{}
 	worker.mu.Unlock()
 	return nil
 }
 
-// stopTurn 像官网用户一样点击标签页上的 Stop 中止本轮生成，生成已结束时不操作
+// stopTurn 在标签页仍处于生成态时点击 Stop 按钮中止本轮生成，避免误点已恢复的 Run 按钮
 func (worker *Worker) stopTurn(tab *chatTab) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	worker.lockInput()
-	defer worker.inputMu.Unlock()
+	defer worker.unlockInput()
 	unboost, err := worker.boostFrames(ctx)
 	if err != nil {
 		return err
@@ -899,7 +2325,6 @@ func (worker *Worker) stopTurn(tab *chatTab) error {
 	return worker.click(ctx, tab.contextID, runButtonSelector, "", "官网 Stop 按钮", pointerMoveDuration)
 }
 
-// click 以可信指针用 move 毫秒移到 contextID 标签页上 selector 与 pattern 匹配的可见元素并点击，name 为错误中的元素名
 func (worker *Worker) click(ctx context.Context, contextID, selector, pattern, name string, move int) error {
 	found, err := worker.client.pointer(ctx, contextID, selector, pattern, true, move)
 	if err != nil {
@@ -911,36 +2336,19 @@ func (worker *Worker) click(ctx context.Context, contextID, selector, pattern, n
 	return nil
 }
 
-// selectTabInPool 从标签页列表中按亲和度挑选一个空闲标签页：优先可续接当前对话的健康标签页，其次空白健康标签页，最后任意空闲标签页
-func selectTabInPool(tabs []*chatTab, model string, contents []json.RawMessage) *chatTab {
-	var matched, empty, fallback *chatTab
-	for _, tab := range tabs {
-		if tab.busy {
-			continue
-		}
-		if !tab.dirty && len(tab.contents) > 0 {
-			action := nextTabAction(tab.model, tab.contents, model, contents)
-			if (action == chatContinue || action == chatRerun) && matched == nil {
-				matched = tab
-			}
-		}
-		if !tab.dirty && !tab.unsent && len(tab.contents) == 0 && empty == nil {
-			empty = tab
-		}
-		if fallback == nil {
-			fallback = tab
-		}
+func (worker *Worker) clickHovered(ctx context.Context, contextID, selector, pattern, name string, move int) error {
+	found, err := worker.client.clickHovered(ctx, contextID, selector, pattern, move)
+	if err != nil {
+		return fmt.Errorf("点击%s: %w", name, err)
 	}
-	if matched != nil {
-		return matched
+	if !found {
+		return fmt.Errorf("%s不存在", name)
 	}
-	if empty != nil {
-		return empty
-	}
-	return fallback
+	return nil
 }
 
-// acquireChat 取得一个空闲的界面对话标签页并标为忙碌；没有空闲标签页时等待正在原标签页重新载入的标签页，全部标签页都在运行对话时在后台新建标签页并载入官网页面，同时等已有标签页空出与新标签页载入完成，先到哪个用哪个
+// acquireChat 取得空闲的界面对话标签页并标为忙碌（跳过仍在函数结果预留期内的标签页）
+// 优先级：可原地续聊/Rerun 的健康页 > 健康空白页（同模型优先） > 其余空闲页；无空闲页时等待重置或后台新建标签页
 func (worker *Worker) acquireChat(ctx context.Context, model string, contents []json.RawMessage) (*chatTab, error) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
@@ -949,16 +2357,33 @@ func (worker *Worker) acquireChat(ctx context.Context, model string, contents []
 		if worker.closed {
 			return nil, errors.New("Camoufox runtime 已关闭")
 		}
-		if chosen := selectTabInPool(worker.chats, model, contents); chosen != nil {
+		resetting := false
+		for _, tab := range worker.chats {
+			if tab.busy {
+				resetting = resetting || tab.resetting
+			}
+		}
+		chosen := selectTabInPool(worker.chats, model, contents)
+		if chosen != nil {
+			stopIdlePrepare(chosen)
+			stopExtraTabTimer(chosen)
 			chosen.busy = true
+			chosen.awaitingFunctionUntil = time.Time{}
 			worker.useTab(chosen.contextID)
 			return chosen, nil
 		}
-		if !worker.chatOpening {
+		// 若有标签页正进行可中断的空闲准备，立即取消让它释放给前台请求
+		for _, tab := range worker.chats {
+			if tab.idlePrepCancel != nil {
+				tab.idlePrepCancel()
+				tab.idlePrepCancel = nil
+			}
+		}
+		if !resetting && !worker.chatOpening {
 			if waited && worker.chatOpenErr != nil {
 				return nil, worker.chatOpenErr
 			}
-			worker.openChat()
+			worker.openChat(model)
 		}
 		if worker.chatsChanged == nil {
 			worker.chatsChanged = make(chan struct{})
@@ -984,17 +2409,20 @@ func (worker *Worker) notifyChats() {
 	}
 }
 
-// openChat 在后台新建标签页并载入官网页面，结束后把它作为空闲标签页加入或记下失败原因，并唤醒等待标签页的请求；期间发生重新载入时关闭该旧标签页；调用方持有 mu
-func (worker *Worker) openChat() {
+// openChat 在后台新建标签页并按请求的 model 载入官网页面（与 ?temporary=true&model=<模型> 一致，不改写偏好）
+// 结束后将其作为空闲标签页加入或记下失败原因并唤醒等待请求；期间发生重新载入时关闭该旧标签页；调用方持有 mu
+func (worker *Worker) openChat(model string) {
 	worker.chatOpening, worker.chatOpenErr = true, nil
 	generation := worker.reloads
 	options := worker.options
 	options.StartupProgress = nil
+	options.Model = shortModelName(model)
 	go func() {
 		tab, err := worker.loadChat(context.Background(), options)
 		worker.mu.Lock()
 		closed := worker.closed
 		stale := worker.reloads != generation
+		shared := worker.host != nil
 		if stale {
 			worker.chatOpenErr = nil
 		} else {
@@ -1003,21 +2431,21 @@ func (worker *Worker) openChat() {
 		worker.chatOpening = false
 		if err == nil && !closed && !stale {
 			worker.chats = append(worker.chats, tab)
+			worker.scheduleExtraTabReclaim(tab)
 			worker.syncReadyPages()
-		} else if err == nil && worker.selected == tab.contextID {
-			worker.selected = ""
+		} else if err == nil {
+			worker.clearSelectedLocked(tab.contextID)
 		}
 		worker.notifyChats()
 		worker.mu.Unlock()
-		if err == nil && !closed && stale {
-			if closeErr := worker.closeTab(tab.contextID); closeErr != nil {
+		if err == nil && ((!closed && stale) || (closed && shared)) {
+			if closeErr := worker.closeTab(tab.contextID); closeErr != nil && !closed {
 				slog.Warn("关闭重新载入前新开的 Camoufox 标签页失败", "context", tab.contextID, "error", closeErr)
 			}
 		}
 	}()
 }
 
-// loadChat 新建标签页、选中后在其中载入官网页面，返回空闲的界面对话标签页
 func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, error) {
 	unboost, err := worker.boostFrames(ctx)
 	if err != nil {
@@ -1030,79 +2458,262 @@ func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, 
 	}
 	worker.lockInput()
 	err = worker.selectTab(ctx, contextID)
-	worker.inputMu.Unlock()
+	worker.unlockInput()
 	if err != nil {
 		return nil, errors.Join(err, worker.closeTab(contextID))
 	}
-	loaded, err := worker.openPage(ctx, options, contextID)
+	loaded, err := worker.openPage(ctx, options, contextID, false)
 	if err != nil {
 		return nil, errors.Join(err, worker.closeTab(contextID))
 	}
-	return &chatTab{contextID: contextID, page: loaded.page}, nil
+	return &chatTab{contextID: contextID, page: loaded.page, model: loaded.model}, nil
 }
 
-// releaseChat 结束标签页上的一轮对话；立即释放标签页忙碌状态与请求计数，completed 为真且标签页未退役时在后台空闲期异步模拟阅读浏览（将鼠标移回对话区并轻滚滚轮），绝不阻塞响应或下一轮请求
-func (worker *Worker) releaseChat(tab *chatTab, completed bool) {
+// releaseChat 结束标签页上的一轮对话：保留当前对话供多轮原地续聊，不再在每轮结束后自动点击 New chat 清空页面
+func (worker *Worker) releaseChat(tab *chatTab, _ bool) {
 	worker.mu.Lock()
-	retired := worker.tabs[tab.contextID] != nil && worker.tabs[tab.contextID].retired
-	shouldBrowse := completed && !worker.closed && !retired
+	stopIdlePrepare(tab)
 	tab.busy = false
+	worker.scheduleExtraTabReclaim(tab)
 	worker.syncReadyPages()
 	worker.notifyChats()
 	worker.mu.Unlock()
 	worker.finishRequest(tab.contextID)
-	if shouldBrowse {
-		go worker.simulatePostTurnReading(tab)
+}
+
+// triggerIdlePrepare 在标签页完全空闲且无前台等待时启动可中断的后台准备（预装桥、切模型、预聚焦与预悬停 Run）
+func (worker *Worker) triggerIdlePrepare(tab *chatTab, gen uint64) {
+	worker.mu.Lock()
+	if worker.closed || tab.idlePrepGen != gen || tab.idlePrepTimer == nil || tab.busy || tab.resetting ||
+		worker.chatsChanged != nil || worker.inputWaiterCount().Load() > 0 || !slices.Contains(worker.chats, tab) {
+		worker.mu.Unlock()
+		return
+	}
+	if use := worker.tabs[tab.contextID]; use != nil && use.retired {
+		tab.idlePrepTimer = nil
+		worker.mu.Unlock()
+		return
+	}
+	targetModel := ""
+	if len(tab.contents) == 0 && !tab.dirty && tab.desiredModel != "" && tab.desiredModel != tab.model && !tab.unselectable[tab.desiredModel] {
+		targetModel = tab.desiredModel
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	tab.idlePrepTimer = nil
+	tab.idlePrepCancel = cancel
+	tab.busy = true
+	tab.resetting = true
+	worker.useTab(tab.contextID)
+	worker.syncReadyPages()
+	worker.mu.Unlock()
+
+	err := worker.runIdlePrepare(ctx, tab, targetModel)
+	cancel()
+
+	worker.mu.Lock()
+	closed := worker.closed
+	tab.idlePrepCancel = nil
+	tab.busy, tab.resetting = false, false
+	worker.scheduleExtraTabReclaim(tab)
+	worker.syncReadyPages()
+	worker.notifyChats()
+	worker.mu.Unlock()
+	worker.finishRequest(tab.contextID)
+	if err != nil && !closed && !errors.Is(err, context.Canceled) {
+		slog.Warn("Camoufox 空闲准备标签页失败", "model", targetModel, "error", err)
 	}
 }
 
-// simulatePostTurnReading 在回答完成后的空闲期异步模拟真人阅读行为（移开鼠标 + 滚轮浏览）；若期间有新请求到来则立即让路退出
-func (worker *Worker) simulatePostTurnReading(tab *chatTab) {
-	delay := time.Duration(900+mathrand.IntN(1300)) * time.Millisecond
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	<-timer.C
-	if worker.inputWaiters.Load() > 0 {
-		return
-	}
-	if !worker.inputMu.TryLock() {
-		return
-	}
-	defer worker.inputMu.Unlock()
-	worker.mu.Lock()
-	retired := worker.closed || (worker.tabs[tab.contextID] != nil && worker.tabs[tab.contextID].retired)
-	active := !retired && !tab.busy && !tab.dirty && worker.selected == tab.contextID && worker.inputWaiters.Load() == 0
-	client := worker.client
-	worker.mu.Unlock()
-	if !active || client == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+func (worker *Worker) runIdlePrepare(ctx context.Context, tab *chatTab, targetModel string) error {
 	unboost, err := worker.boostFrames(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	defer unboost()
-	_ = client.simulateReading(ctx, tab.contextID, func() bool { return worker.inputWaiters.Load() > 0 })
-}
-
-// selectChat 选中标签页；调用方持有 inputMu
-func (worker *Worker) selectChat(ctx context.Context, tab *chatTab) error {
+	worker.lockInputIdle()
+	defer worker.unlockInput()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	worker.mu.Lock()
-	selected := worker.selected
+	retired := worker.closed || (worker.tabs[tab.contextID] != nil && worker.tabs[tab.contextID].retired)
 	worker.mu.Unlock()
-	if selected == tab.contextID {
+	if retired {
 		return nil
 	}
-	if _, err := worker.evaluateChrome(ctx, fmt.Sprintf(selectTabExpression, tab.contextID)); err != nil {
+	if err := worker.selectChat(ctx, tab); err != nil {
+		return err
+	}
+	if err := worker.client.waitFor(ctx, tab.contextID, `!`+generationRunningExpression, 5*time.Second); err != nil {
+		return err
+	}
+	// 空闲时预装常驻流式响应桥，使请求到来时热路径零装卸开销
+	if err := worker.ensureChromeStreamBridge(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if targetModel != "" {
+		if err := worker.switchModel(ctx, tab, targetModel); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	focused, err := worker.client.evaluateBool(ctx, tab.contextID, promptFocusedExpression)
+	if err != nil {
+		return err
+	}
+	if !focused {
+		worker.mu.Lock()
+		tab.runHovered = false
+		worker.mu.Unlock()
+		if err := worker.click(ctx, tab.contextID, promptBoxSelector, "", "官网输入框", pointerMoveDuration); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	worker.mu.Lock()
+	alreadyHovered := tab.runHovered
+	worker.mu.Unlock()
+	if alreadyHovered {
+		return nil
+	}
+	found, err := worker.client.pointer(ctx, tab.contextID, runButtonSelector, "", false, pointerMoveDuration)
+	if err != nil {
+		return fmt.Errorf("空闲指针移到官网 Run 按钮: %w", err)
+	}
+	if !found || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	worker.mu.Lock()
+	tab.runHovered = true
+	worker.mu.Unlock()
+	return nil
+}
+
+// scheduleIdlePrepare 在标签页首次就绪后的空闲时间内安排一次可中断的预装拦截、预聚焦与指针预悬停
+func (worker *Worker) scheduleIdlePrepare(tab *chatTab) {
+	if tab == nil {
+		return
+	}
+	worker.mu.Lock()
+	if !worker.closed && !tab.busy && !tab.resetting && tab.idlePrepTimer == nil && worker.chatsChanged == nil && worker.inputWaiterCount().Load() == 0 {
+		tab.idlePrepGen++
+		gen := tab.idlePrepGen
+		tab.idlePrepTimer = time.AfterFunc(coldPrepareDelay, func() {
+			worker.triggerIdlePrepare(tab, gen)
+		})
+	}
+	worker.mu.Unlock()
+}
+
+// resetChat 像官网用户开始新话题一样在标签页上点 New chat 并丢弃当前对话，结束后标签页变为空闲；若期望模型与页面模型尚不一致则再安排可中断的空闲切模型
+func (worker *Worker) resetChat(tab *chatTab) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	err := worker.clearChat(ctx, tab)
+	cancel()
+	worker.mu.Lock()
+	closed := worker.closed
+	tab.busy, tab.resetting = false, false
+	needIdleSwitch := !closed && tab.desiredModel != "" && tab.desiredModel != tab.model && !tab.unselectable[tab.desiredModel] &&
+		worker.chatsChanged == nil && worker.inputWaiterCount().Load() == 0
+	if needIdleSwitch && tab.idlePrepTimer == nil {
+		tab.idlePrepGen++
+		gen := tab.idlePrepGen
+		tab.idlePrepTimer = time.AfterFunc(idleModelSwitchDelay, func() {
+			worker.triggerIdlePrepare(tab, gen)
+		})
+	}
+	worker.scheduleExtraTabReclaim(tab)
+	worker.syncReadyPages()
+	worker.notifyChats()
+	worker.mu.Unlock()
+	worker.finishRequest(tab.contextID)
+	if err != nil && !closed {
+		slog.Warn("Camoufox 标签页新开对话失败", "context", tab.contextID, "error", err)
+	}
+}
+
+func (worker *Worker) clearChat(ctx context.Context, tab *chatTab) error {
+	unboost, err := worker.boostFrames(ctx)
+	if err != nil {
+		return err
+	}
+	defer unboost()
+	worker.lockInputIdle()
+	defer worker.unlockInput()
+	worker.mu.Lock()
+	retired := worker.closed || (worker.tabs[tab.contextID] != nil && worker.tabs[tab.contextID].retired)
+	worker.mu.Unlock()
+	if retired {
+		return nil
+	}
+	if err := worker.selectChat(ctx, tab); err != nil {
+		return err
+	}
+	if err := worker.client.waitFor(ctx, tab.contextID, `!`+generationRunningExpression, 15*time.Second); err != nil {
+		return fmt.Errorf("等待上一轮生成结束: %w", err)
+	}
+	if _, err := dismissKnownOverlays(ctx, worker.client, tab.contextID); err != nil {
+		return err
+	}
+	if err := worker.newChat(ctx, tab); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := worker.ensureChromeStreamBridge(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	focused, err := worker.client.evaluateBool(ctx, tab.contextID, promptFocusedExpression)
+	if err != nil {
+		return err
+	}
+	if !focused {
+		if err := worker.click(ctx, tab.contextID, promptBoxSelector, "", "官网输入框", pointerMoveDuration); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	found, err := worker.client.pointer(ctx, tab.contextID, runButtonSelector, "", false, pointerMoveDuration)
+	if err != nil {
+		return fmt.Errorf("指针移到官网 Run 按钮: %w", err)
+	}
+	if !found || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	worker.mu.Lock()
+	tab.runHovered = true
+	worker.mu.Unlock()
+	return nil
+}
+
+// selectChat 选中标签页并确保其图层绘制处于开启状态；调用方持有 inputMu 并已提高帧率，界面操作结束时停止全部标签页的绘制
+func (worker *Worker) selectChat(ctx context.Context, tab *chatTab) error {
+	if worker.getSelected() == tab.contextID {
+		return nil
+	}
+	expr := fmt.Sprintf(selectTabExpression, tab.contextID)
+	if worker.options.Headless && !worker.options.liveView {
+		expr = fmt.Sprintf(selectTabAndRenderExpression, tab.contextID)
+	}
+	if _, err := worker.chromeEvaluate(ctx, expr); err != nil {
 		return fmt.Errorf("选中标签页: %w", err)
 	}
 	if err := worker.client.waitFor(ctx, tab.contextID, `document.visibilityState === 'visible'`, 10*time.Second); err != nil {
 		return fmt.Errorf("等待标签页可见: %w", err)
 	}
-	worker.mu.Lock()
-	worker.selected = tab.contextID
-	worker.mu.Unlock()
+	worker.setSelected(tab.contextID)
 	return nil
 }

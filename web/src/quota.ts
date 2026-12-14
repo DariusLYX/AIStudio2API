@@ -1,6 +1,6 @@
 import { apiVisible } from '@/apiModels'
 import { splitReason } from '@/cooldowns'
-import type { Account, Cooldown, Model, ServiceConfig, UsagePair } from '@/types'
+import type { Account, Cooldown, ServiceConfig, UsagePair } from '@/types'
 
 // QuotaStatus 是账户在一个模型上的额度状态：available 可以接收请求，cooling 短时冷却，exhausted 额度用尽，unavailable 账户本身不可用
 export type QuotaStatus = 'available' | 'cooling' | 'exhausted' | 'unavailable'
@@ -11,28 +11,13 @@ const exhaustedKinds = new Set(['每日限额', '套餐限额', '无配额'])
 // usableStates 是可以接收请求的账户状态，cooldown 的账户按各模型的冷却判断
 const usableStates = new Set<Account['state']>(['ready', 'busy', 'cooldown'])
 
-// usableAccount 判断账户已启用且处于可以接收请求的状态
 export function usableAccount(account: Account): boolean {
   return account.enabled && usableStates.has(account.state)
 }
 
-// callableModels 返回账户目录中公开 API 提供、按账户权益能调用的模型：access_modes 为空时任何权益可用，含 3 时 Pro 与 Ultra 可用，含 4 时 Ultra 可用
-function callableModels(
-  account: Account,
-  catalog: Model[],
-  config: ServiceConfig | null,
-): string[] {
-  const modes = new Map(catalog.map((model) => [model.id, model.access_modes ?? []]))
-  return account.models.filter((id) => {
-    if (!apiVisible({ id }, config)) return false
-    const access = modes.get(id) ?? []
-    return (
-      access.length === 0 ||
-      (access.includes(3) &&
-        (account.benefit_tier === 'Pro' || account.benefit_tier === 'Ultra')) ||
-      (access.includes(4) && account.benefit_tier === 'Ultra')
-    )
-  })
+// callableModels 返回账户可以调用且公开 API 提供的模型：能否调用由后端按选号的同一判定给出，公开 API 是否提供由设置决定
+function callableModels(account: Account, config: ServiceConfig | null): string[] {
+  return account.callable_models.filter((id) => apiVisible({ id }, config))
 }
 
 // QuotaEntry 是一个账户在一个模型上的额度状态与决定它的冷却
@@ -42,7 +27,6 @@ export interface QuotaEntry {
   cooldown?: Cooldown | undefined
 }
 
-// PoolModel 是号池中一个模型的账户分布
 export interface PoolModel {
   id: string
   total: number
@@ -55,7 +39,8 @@ export interface PoolModel {
   entries: QuotaEntry[]
 }
 
-// activeCooldowns 返回各账户各模型当前生效、结束最晚的冷却：Playground 冷却记在模型 ID 上，-build 模型的冷却记在 -build 模型 ID 上（assistant 通道）；Build 代理通道的冷却不计入
+// activeCooldowns 返回各账户各模型当前生效且结束最晚的冷却
+// Playground 记在模型 ID 上，-build 记在 -build 模型 ID 上（assistant 通道），Build 代理通道冷却不计入
 export function activeCooldowns(
   cooldowns: Cooldown[],
   now: number,
@@ -72,12 +57,10 @@ export function activeCooldowns(
   return result
 }
 
-// cooldownStatus 返回冷却对应的额度状态
 function cooldownStatus(cooldown: Cooldown): 'cooling' | 'exhausted' {
   return exhaustedKinds.has(splitReason(cooldown.reason).category) ? 'exhausted' : 'cooling'
 }
 
-// quotaEntry 返回账户在模型上的额度状态
 function quotaEntry(account: Account, cooldown: Cooldown | undefined): QuotaEntry {
   if (!usableAccount(account)) return { account, status: 'unavailable', cooldown }
   if (cooldown === undefined) return { account, status: 'available' }
@@ -88,7 +71,6 @@ function quotaEntry(account: Account, cooldown: Cooldown | undefined): QuotaEntr
 export function poolModels(
   accounts: Account[],
   cooldowns: Cooldown[],
-  catalog: Model[],
   now: number,
   config: ServiceConfig | null,
 ): Map<string, PoolModel> {
@@ -96,7 +78,7 @@ export function poolModels(
   const pool = new Map<string, PoolModel>()
   for (const account of accounts) {
     const own = active.get(account.id)
-    for (const id of callableModels(account, catalog, config)) {
+    for (const id of callableModels(account, config)) {
       let model = pool.get(id)
       if (model === undefined) {
         model = {
@@ -124,7 +106,8 @@ export function poolModels(
   return pool
 }
 
-// quotaModel 把请求中的模型名对应到号池中的模型：去掉思考强度后缀，公开 API 提供的模型再去掉 -search 或 -build 后缀；不提供的模型保留原名，不记到其他模型
+// quotaModel 把请求模型名映射到号池模型：先去思考强度后缀，公开 API 提供的模型再去 -search 或 -build 后缀
+// 非公开模型保留原名，不归并到其他模型
 export function quotaModel(
   id: string,
   pool: Map<string, PoolModel>,
@@ -136,7 +119,6 @@ export function quotaModel(
   return pool.has(stripped) ? stripped : plain
 }
 
-// PoolAccount 是号池中一个账户在各模型上的额度分布
 export interface PoolAccount {
   account: Account
   total: number
@@ -154,14 +136,13 @@ export interface PoolAccount {
 export function poolAccounts(
   accounts: Account[],
   cooldowns: Cooldown[],
-  catalog: Model[],
   now: number,
   config: ServiceConfig | null,
 ): PoolAccount[] {
   const active = activeCooldowns(cooldowns, now)
   return accounts.map((account) => {
     const own = active.get(account.id)
-    const models = callableModels(account, catalog, config)
+    const models = callableModels(account, config)
     const row: PoolAccount = {
       account,
       total: models.length,
@@ -189,7 +170,6 @@ export function poolAccounts(
   })
 }
 
-// pairTotals 按 key 汇总用量组合的请求、限流与 Token
 export function pairTotals(
   pairs: UsagePair[],
   key: (pair: UsagePair) => string,

@@ -28,6 +28,8 @@ const (
 	analyticsFlushDelay = 5 * time.Second
 	// analyticsJoinInterval 是 gtag 经 analytics.google.com 发送命中时再次附带 _gaz=1 的最小间隔
 	analyticsJoinInterval = 60 * time.Second
+	// analyticsSessionTimeout 是 GA4 同一用户在已授予统计存储（gcs=G111）时复用会话 sid 的超时时长
+	analyticsSessionTimeout = 30 * time.Minute
 	// analyticsConsentDenied 是 Cookie 提示条拒绝后 gtag 命中的同意状态参数
 	analyticsConsentDenied = "gcs=G100&gcd=13q3q3l3q5l1&npa=1&dma=0"
 	// analyticsConsentGranted 是不需要 Cookie 提示条且无本地选择记录时 gtag 命中的同意状态参数
@@ -132,7 +134,8 @@ func tagBlob(body []byte) (map[string]json.RawMessage, string, error) {
 	return blob, build, nil
 }
 
-// parseContainerScript 读出 GTM 容器脚本的构建号、容器内部编号、改写主机名的后缀、blob 22 中按访问地区判定的欧洲经济区标记，以及与 gtag 脚本同样位置的容器版本、实验、实验研究与诊断抽样概率
+// parseContainerScript 从 GTM 容器脚本提取构建号、内部编号、主机改写后缀与 blob 22 欧洲经济区标记
+// 同时按 gtag 脚本规则解析容器版本、固定实验、实验研究与诊断抽样概率
 func parseContainerScript(body []byte) (tagScript, error) {
 	blob, _, err := tagBlob(body)
 	if err != nil {
@@ -161,7 +164,8 @@ func parseContainerScript(body []byte) (tagScript, error) {
 	return script, nil
 }
 
-// parseGtagScript 读出 gtag 脚本 blob 中的构建号、目标版本（6）、固定上报的实验（44、67）与初始化时分组的实验研究（56）：按需记录的研究、第三类研究与没有对照组的低概率研究不分组
+// parseGtagScript 从 gtag 脚本 blob 读取构建号、目标版本（6）、固定实验（44、67）与实验研究（56）
+// 按需记录研究、第 3 类研究及概率 <= 0.5 但无对照组的研究不参与初始化分组
 func parseGtagScript(body []byte) (tagScript, error) {
 	blob, build, err := tagBlob(body)
 	if err != nil {
@@ -223,7 +227,8 @@ func (study tagStudy) assign() int64 {
 	return 0
 }
 
-// analyticsEvent 是一个 GA4 事件：gtm 表示由 GTM 标签触发，page 表示带 dp，conversion 表示转化事件，location 不为空时取代页面地址作 dl
+// analyticsEvent 是一个 GA4 事件：gtm 表示由 GTM 标签触发，page 表示带 dp，conversion 表示转化事件
+// location 非空时取代页面地址作为 dl
 type analyticsEvent struct {
 	name       string
 	location   string
@@ -234,7 +239,7 @@ type analyticsEvent struct {
 	at         time.Time
 }
 
-// analyticsTarget 是页面上一个已载入的 gtag 目标
+// analyticsTarget 是页面上一个已载入的 gtag 目标，全部可变字段由所属 pageAnalytics.mu 保护
 type analyticsTarget struct {
 	tag analyticsTag
 	// build、version 与 container 拼成命中的 gtm 参数
@@ -245,6 +250,7 @@ type analyticsTarget struct {
 	rcb       int
 	ecid      uint32
 	sid       int64
+	sct       int
 	seq       int
 	last      time.Time
 	// gazAt 是上次经 analytics.google.com 发送命中时附带 _gaz=1 的时刻
@@ -254,13 +260,15 @@ type analyticsTarget struct {
 	// script 是目标的 gtag 脚本地址，cached 表示它取自页面缓存
 	script string
 	cached bool
-	// diagnostics 表示这次载入进入 tag 诊断抽样，pid 是诊断上报的页面编号，hits 与 fallbacks 是已发出的命中与改发到 www.google.com 的命中数
+	// diagnostics 表示进入 tag 诊断抽样，pid 为页面编号，hits 与 fallbacks 为总命中与改发次数
 	diagnostics     bool
 	pid             int64
 	hits, fallbacks int
 }
 
-// pageAnalytics 是官网页面上 GTM 与 gtag 的 GA4 上报
+// pageAnalytics 负责官网页面 GTM 与 gtag 的 GA4 上报，见 aistudio/waa/waa.md「与官网会话的差异」
+// mu 保护其下全部可变字段及各 analyticsTarget 可变字段；网络请求与等待均在锁外执行
+// 锁序：mu -> runtime.session.mu / runtime.bgMu
 type pageAnalytics struct {
 	runtime *goWAARuntime
 	// container 是文档中 GTM 容器脚本的地址
@@ -278,9 +286,10 @@ type pageAnalytics struct {
 	// granted 表示 2a.json 返回不需要提示条且账户无本地选择记录，广告与统计存储均为 granted
 	granted bool
 	// rewritten 是 GTM 改写主机名后的页面地址
-	rewritten string
-	cid       string
-	shared    map[int]int64
+	rewritten  string
+	cid        string
+	firstVisit bool
+	shared     map[int]int64
 	targets   []*analyticsTarget
 	// loaded 表示 GTM 容器与各 gtag 脚本的载入已结束，此后事件只交给已载入的目标
 	loaded bool
@@ -300,7 +309,8 @@ func newPageAnalytics(runtime *goWAARuntime, body []byte, target string) *pageAn
 	}
 }
 
-// load 在 Cookie 提示条载入回调时像官网页面一样记下 gtm.start，随后载入 GTM 容器脚本，再并发载入各 gtag 脚本，每个 gtag 载完后发出 page_view；失败不影响页面与其余目标
+// load 在 Cookie 提示条回调时记下 gtm.start，载入 GTM 容器后并发载入各 gtag 并发出 page_view
+// 单个脚本载入失败时仅跳过该目标，结束时经 finishLoad 补记期间暂存的事件
 func (analytics *pageAnalytics) load(ctx context.Context) {
 	if analytics == nil {
 		return
@@ -377,7 +387,8 @@ func (analytics *pageAnalytics) finishLoad() {
 	analytics.waiting = nil
 }
 
-// ready 在 gtag 目标载入后按页面共用与本目标的实验分组定下命中参数，按诊断抽样在 gtm.init 时发出 tag 诊断，再发出 page_view；address 是 gtag 脚本地址，cached 表示它取自页面缓存
+// ready 在 gtag 载入后按共用与独立实验分组确定命中参数，按抽样发出 gtm.init 诊断并发出 page_view
+// address 为 gtag 脚本地址，cached 表示其来自页面缓存
 func (analytics *pageAnalytics) ready(tag analyticsTag, container *tagScript, script *tagScript, address string, cached bool) {
 	analytics.mu.Lock()
 	defer analytics.mu.Unlock()
@@ -385,25 +396,46 @@ func (analytics *pageAnalytics) ready(tag analyticsTag, container *tagScript, sc
 		return
 	}
 	now := time.Now()
+	sid := now.Unix()
+	sct := 1
+	firstVisit := true
+	firstTarget := analytics.cid == ""
+	sessionStart := true
+	if analytics.granted {
+		cid, freshVisit, s, count, freshSession := analytics.runtime.session.analyticsIdentity(tag.id, now)
+		if firstTarget {
+			analytics.cid = cid
+			analytics.firstVisit = freshVisit
+		}
+		firstVisit = analytics.firstVisit
+		sid, sct, sessionStart = s, count, freshSession
+	} else if firstTarget {
+		analytics.cid = strconv.FormatUint(uint64(rand.Uint32()>>1), 10) + "." + strconv.FormatInt(now.Unix(), 10)
+		analytics.firstVisit = true
+	} else {
+		firstVisit = analytics.firstVisit
+	}
 	target := &analyticsTarget{
 		tag: tag, build: container.Build, version: script.Version, container: container.Container, tagExp: analytics.experiments(script),
-		rcb: rand.IntN(20), ecid: rand.Uint32() >> 1, sid: now.Unix(), last: now, script: address, cached: cached,
+		rcb: rand.IntN(20), ecid: rand.Uint32() >> 1, sid: sid, sct: sct, last: now, script: address, cached: cached,
 	}
 	if tagSample() >= 1-script.Diagnostics {
 		target.diagnostics, target.pid = true, rand.Int64N(1<<31)
 		analytics.diagnose(target, false)
 	}
-	first := analytics.cid == ""
-	if first {
-		analytics.cid = strconv.FormatUint(uint64(rand.Uint32()>>1), 10) + "." + strconv.FormatInt(now.Unix(), 10)
-	}
 	analytics.targets = append(analytics.targets, target)
-	view := analyticsEvent{name: "page_view", gtm: true, at: now, params: []string{"_fv=1"}}
-	if first {
-		view.params = append(view.params, "_nsi=1")
+	var params []string
+	if firstVisit {
+		params = append(params, "_fv=1")
+		if firstTarget {
+			params = append(params, "_nsi=1")
+		}
 	}
-	view.params = append(view.params, "_ss=1")
-	view.params = append(view.params, analytics.eventParams(tag, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")...)
+	if sessionStart {
+		params = append(params, "_ss=1")
+	}
+	params = append(params, analytics.eventParams(tag, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")...)
+	view := analyticsEvent{name: "page_view", gtm: true, at: now, params: params}
 	analytics.send(target, []analyticsEvent{view}, now)
 }
 
@@ -474,7 +506,8 @@ func (analytics *pageAnalytics) rejected(at time.Time) {
 	})
 }
 
-// clicked 记录在 at 点击 Run：GTM 为各目标记下 run_prompt 与 all_content_click，run_prompt 为转化事件的目标随即连同攒下的事件发出
+// clicked 记录在 at 点击 Run：GTM 为各目标记下 run_prompt 与 all_content_click
+// run_prompt 为转化事件的目标随即连同攒下的事件发出
 func (analytics *pageAnalytics) clicked(at time.Time) {
 	if analytics == nil {
 		return
@@ -552,7 +585,7 @@ func (analytics *pageAnalytics) flush(target *analyticsTarget, now time.Time) {
 	analytics.send(target, events, now)
 }
 
-// close 像官网页面卸载一样发出各目标攒下的事件与 user_engagement 并停止上报
+// close 在页面卸载时发出各目标攒下的事件、user_engagement 及诊断收尾（如抽中），随后停止上报
 func (analytics *pageAnalytics) close() {
 	if analytics == nil {
 		return
@@ -578,7 +611,8 @@ func (analytics *pageAnalytics) close() {
 	analytics.waiting = nil
 }
 
-// send 以 fetch keepalive 发出目标的一次命中：一个事件时参数全在地址中，多个事件时共用参数在地址中、各事件参数按行放在正文；请求没有得到响应时像 gtag 一样以不带凭据的请求改发到 www.google.com；调用方持有 mu
+// send 以 fetch keepalive 发出一次 GA4 命中：单事件参数全在查询串，多事件共用参数在查询串、事件按行放正文
+// 请求失败（非取消）时以匿名请求改发至 www.google.com；调用方持有 mu
 func (analytics *pageAnalytics) send(target *analyticsTarget, events []analyticsEvent, now time.Time) {
 	target.seq++
 	target.hits++
@@ -630,7 +664,10 @@ func (analytics *pageAnalytics) send(target *analyticsTarget, events []analytics
 	if len(events) == 1 && events[0].location != "" {
 		location[1] = "dl=" + uriComponent(events[0].location)
 	}
-	session := []string{"sid=" + strconv.FormatInt(target.sid, 10), "sct=1", segment}
+	session := []string{"sid=" + strconv.FormatInt(target.sid, 10), "sct=" + strconv.Itoa(target.sct), segment}
+	if analytics.granted {
+		analytics.runtime.session.touchAnalyticsSession(tag.id, now)
+	}
 	tfd := "tfd=" + strconv.FormatInt(now.Sub(analytics.runtime.profile.NavigationStart).Milliseconds(), 10)
 	var body []byte
 	if len(events) == 1 {
@@ -684,22 +721,22 @@ func (analytics *pageAnalytics) send(target *analyticsTarget, events []analytics
 	address := collectURL + "?" + strings.Join(query, "&")
 	fallback := analyticsFallbackURL + "?" + strings.Join(fallbackQuery(query, tag.flags), "&")
 	runtime := analytics.runtime
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
+	unloading := runtime.unloading.Load()
+	runtime.startTelemetrySend(unloading, func(ctx context.Context) {
 		response, err := runtime.do(ctx, http.MethodPost, address, body, headers)
 		if err == nil {
-			runtime.drain(response, nil)
+			runtime.drainDiscard(response, nil)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		analytics.mu.Lock()
 		target.fallbacks++
 		analytics.mu.Unlock()
 		headers.Set("Sec-Fetch-Site", fetchSite(analyticsFallbackURL))
-		anonymous, cancel := context.WithTimeout(withRequestClass(context.Background(), requestClass{anonymous: true}), time.Minute)
-		defer cancel()
-		runtime.drain(runtime.do(anonymous, http.MethodPost, fallback, body, headers))
-	}()
+		runtime.drainDiscard(runtime.do(withRequestClass(ctx, requestClass{anonymous: true}), http.MethodPost, fallback, body, headers))
+	})
 }
 
 // tagSample 是 GTM 容器与 gtag 每次载入为 tag 诊断抽样取的随机数
@@ -708,7 +745,8 @@ var tagSample = rand.Float64
 // analyticsDiagnosticsURL 是 GTM 容器与 gtag 发出 tag 诊断的地址
 const analyticsDiagnosticsURL = tagManagerOrigin + "/td"
 
-// diagnose 像抽中诊断的 gtag 一样发出 tag 诊断：gtm.init 时以图片请求发 seq=1，页面 pagehide 时（fin）以 fetch keepalive 发 seq=2 并带各端点的命中计数 mde，再以脚本地址加 is_td=1 请求一次；调用方持有 mu
+// diagnose 发出 gtag 的 tag 诊断：gtm.init 时以图片请求发 seq=1
+// 页面卸载时（fin=true）以 fetch keepalive 发 seq=2 与 mde 计数，再以脚本地址加 is_td=1 请求一次；调用方持有 mu
 func (analytics *pageAnalytics) diagnose(target *analyticsTarget, fin bool) {
 	tag := target.tag
 	params := []string{"v=3", "t=t", "pid=" + strconv.FormatInt(target.pid, 10), "gtm=" + target.gtmParam(false), "seq=1", "exp=" + target.tagExp,
@@ -743,18 +781,18 @@ func (analytics *pageAnalytics) diagnose(target *analyticsTarget, fin bool) {
 	query := "&" + strings.Join(params, "&")
 	address := analyticsDiagnosticsURL + "?id=" + tag.id + query
 	runtime := analytics.runtime
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		runtime.drain(runtime.do(ctx, method, address, nil, headers))
-		if fin {
+	unloading := fin || runtime.unloading.Load()
+	runtime.startTelemetrySend(unloading, func(ctx context.Context) {
+		runtime.drainDiscard(runtime.do(ctx, method, address, nil, headers))
+		if fin && ctx.Err() == nil {
 			script := target.script + "&is_td=1" + query
-			runtime.drain(runtime.do(ctx, http.MethodGet, script, nil, subresourceHeaders(script, "*/*", "script", "")))
+			runtime.drainDiscard(runtime.do(ctx, http.MethodGet, script, nil, subresourceHeaders(script, "*/*", "script", "")))
 		}
-	}()
+	})
 }
 
-// diagnoseContainer 像抽中诊断的 GTM 容器一样在 gtm.init 时以图片请求发出 seq=1 的 tag 诊断：experiments 是容器上报的实验，cached 表示容器脚本取自页面缓存
+// diagnoseContainer 在 gtm.init 时以图片请求发出 GTM 容器的 seq=1 tag 诊断
+// experiments 为容器上报的实验串，cached 表示容器脚本取自页面缓存
 func (analytics *pageAnalytics) diagnoseContainer(ctx context.Context, container *tagScript, experiments string, cached bool) {
 	address, err := url.Parse(analytics.container)
 	if err != nil {
@@ -769,7 +807,7 @@ func (analytics *pageAnalytics) diagnoseContainer(ctx context.Context, container
 		"dl=" + uriComponent(strings.TrimPrefix(analytics.location, "https://")), "tdp=" + id + ";" + container.Version + ";0;0;0", "frm=0", "rtg=" + container.Container, slo, "hlo=1", "lst=2", "bt=0", "ct=3", "jsp=16~17", "z=0"}
 	reqCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	analytics.runtime.drain(analytics.runtime.do(reqCtx, http.MethodGet, analyticsDiagnosticsURL+"?"+strings.Join(params, "&"), nil, diagnosticsImageHeaders()))
+	analytics.runtime.drainDiscard(analytics.runtime.do(reqCtx, http.MethodGet, analyticsDiagnosticsURL+"?"+strings.Join(params, "&"), nil, diagnosticsImageHeaders()))
 }
 
 // diagnosticsImageHeaders 返回 Firefox 以图片请求发出 tag 诊断的请求头
@@ -807,7 +845,7 @@ func (target *analyticsTarget) gtmParam(fired bool) string {
 	return gtm + "za20gzb9" + target.container + "zd9" + target.container + "xf1"
 }
 
-// engagement 返回事件距目标上一个事件的参与时长参数 _et，为 0 时为空，并记下事件时刻；调用方持有 mu
+// engagement 返回事件距目标上次事件的参与时长参数 _et（毫秒，<= 0 时为空），并推进 target.last；调用方持有 mu
 func (analytics *pageAnalytics) engagement(target *analyticsTarget, at time.Time) string {
 	elapsed := at.Sub(target.last).Milliseconds()
 	if at.After(target.last) {

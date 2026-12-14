@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -52,6 +53,8 @@ type interactionRequest struct {
 		Image             *struct {
 			AspectRatio string `json:"aspect_ratio"`
 			ImageSize   string `json:"image_size"`
+			Background  string `json:"background"`
+			Task        string `json:"task"`
 		} `json:"image_config"`
 		Video *struct {
 			Task string `json:"task"`
@@ -60,10 +63,11 @@ type interactionRequest struct {
 	} `json:"generation_config"`
 	// stream 是后台交互的事件记录，下标加一即 event_id
 	stream *streamLog
-	// cache 是 cached_content 引用的显式缓存
-	cache *geminiCache
-	// inputSteps 是提前整理好的输入步骤，避免生成期间整份持有原始 Input JSON
+	cache  *geminiCache
+	// inputSteps 为请求进入生成前提前提取的输入步骤，提取后即清空 Input
 	inputSteps []json.RawMessage
+	// toolSteps 是本次输入中带工具增删的 system_input 步骤
+	toolSteps []json.RawMessage
 }
 
 // interactionAgentConfig 是公开请求的 agent_config，max_total_tokens 按官方 REST 为字符串，也接受数字
@@ -188,7 +192,6 @@ type interactionTool struct {
 	TopK                 *int     `json:"top_k"`
 }
 
-// interactionTranscriptionConfig 表示 generation_config.transcription_config
 type interactionTranscriptionConfig struct {
 	AdaptationPhrases      []string        `json:"adaptation_phrases"`
 	CustomVocabulary       []string        `json:"custom_vocabulary"`
@@ -199,22 +202,34 @@ type interactionTranscriptionConfig struct {
 	TimestampGranularities []string        `json:"timestamp_granularities"`
 }
 
-// config 返回转录配置，mode 接受 "smart" 或 {"type":"smart"}
+// config 返回转录配置，mode 接受 "smart"/"verbatim" 或带嵌套配置的对象
 func (config interactionTranscriptionConfig) config() (*aistudio.TranscriptionConfig, error) {
 	mode := ""
+	granularities := slices.Clone(config.TimestampGranularities)
+	diarizationMode := config.DiarizationMode
+	sourceText := ""
 	if rawJSONConfigured(config.Mode) && json.Unmarshal(config.Mode, &mode) != nil {
 		var object struct {
-			Type string `json:"type"`
+			Type                   string   `json:"type"`
+			TimestampGranularities []string `json:"timestamp_granularities"`
+			DiarizationMode        string   `json:"diarization_mode"`
+			SourceText             string   `json:"source_text"`
 		}
 		if err := json.Unmarshal(config.Mode, &object); err != nil {
 			return nil, fmt.Errorf("transcription_config.mode: %w", err)
 		}
 		mode = object.Type
+		granularities = append(granularities, object.TimestampGranularities...)
+		diarizationMode = cmp.Or(object.DiarizationMode, diarizationMode)
+		sourceText = object.SourceText
 	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
 	return &aistudio.TranscriptionConfig{
-		WordTimestamps: slices.Contains(config.TimestampGranularities, "word"), SpeakerLabels: config.DiarizationMode == "speaker",
-		CustomVocabulary: config.CustomVocabulary, LanguageCodes: config.LanguageCodes, SmartTranscription: mode == "smart",
-		AdaptationPhrases: config.AdaptationPhrases, LanguageHints: config.LanguageHints,
+		WordTimestamps: slices.Contains(granularities, "word"), SpeakerLabels: strings.EqualFold(diarizationMode, "speaker"),
+		CustomVocabulary: config.CustomVocabulary, LanguageCodes: config.LanguageCodes,
+		SmartTranscription: mode == "smart",
+		AdaptationPhrases:  config.AdaptationPhrases, LanguageHints: config.LanguageHints,
+		SourceText: sourceText,
 	}, nil
 }
 
@@ -233,6 +248,7 @@ type interactionFormat struct {
 	BitRate     int             `json:"bit_rate"`
 	AspectRatio string          `json:"aspect_ratio"`
 	ImageSize   string          `json:"image_size"`
+	Background  string          `json:"background"`
 	Duration    string          `json:"duration"`
 	Resolution  string          `json:"resolution"`
 }
@@ -259,13 +275,16 @@ type interactionInput struct {
 	SearchType  string             `json:"search_type"`
 	ServerName  string             `json:"server_name"`
 	Annotations []struct {
-		Type    string `json:"type"`
-		Speaker string `json:"speaker"`
-		Style   string `json:"style"`
+		Type          string `json:"type"`
+		Speaker       string `json:"speaker"`
+		Style         string `json:"style"`
+		ReferenceType string `json:"reference_type"`
 	} `json:"annotations"`
+	// RemovedTools 与 AddedTools 是 system_input 步骤撤下与加入的工具
+	RemovedTools []interactionTool `json:"removed_tools"`
+	AddedTools   []interactionTool `json:"added_tools"`
 }
 
-// interactionContentParts 把 Interactions 内容块数组转成 part
 func interactionContentParts(raw json.RawMessage) ([]aistudio.Part, error) {
 	var contents []interactionInput
 	if err := json.Unmarshal(raw, &contents); err != nil {
@@ -299,7 +318,7 @@ func interactionList[T any](raw json.RawMessage) ([]T, error) {
 	return []T{item}, nil
 }
 
-// toGenerateRequest 映射模型、结构化输入、生成参数与函数声明
+// toGenerateRequest 将 Interactions 请求转换为统一生成请求，合并 response_format 与旧输出字段
 func (request interactionRequest) toGenerateRequest(id string) (aistudio.GenerateRequest, error) {
 	model := request.Model
 	if strings.TrimSpace(model) == "" {
@@ -374,16 +393,20 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			if _, ok := outputAudioEncodings[format.MIME]; format.MIME != "" && !ok {
 				return generate, fmt.Errorf("audio mime_type must be audio/wav, audio/l16, audio/mp3, audio/ogg_opus, audio/alaw or audio/mulaw")
 			}
-			if format.SampleRate < 0 || format.BitRate < 0 {
-				return generate, fmt.Errorf("audio sample_rate and bit_rate must not be negative")
+			if err := validateAudioFormat(format.SampleRate, format.BitRate); err != nil {
+				return generate, fmt.Errorf("audio %w", err)
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityAudio)
 		case "image":
-			if format.MIME != "" && format.MIME != "image/jpeg" {
-				return generate, fmt.Errorf("image mime_type must be image/jpeg")
+			if format.MIME != "" && format.MIME != "image/jpeg" && format.MIME != "image/png" {
+				return generate, fmt.Errorf("image mime_type must be image/jpeg or image/png")
+			}
+			background, err := imageBackground(format.Background)
+			if err != nil {
+				return generate, fmt.Errorf("response_format: %w", err)
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityImage)
-			generate.Config.ImageConfig = &aistudio.ImageConfig{AspectRatio: format.AspectRatio, ImageSize: format.ImageSize}
+			generate.Config.ImageConfig = &aistudio.ImageConfig{OutputMIME: format.MIME, AspectRatio: format.AspectRatio, ImageSize: format.ImageSize, Background: background}
 		case "video":
 			seconds, err := videoDurationSeconds(format.Duration)
 			if err != nil {
@@ -477,14 +500,14 @@ func interactionServerSteps(tools aistudio.Tools) bool {
 	return len(tools.Google) > 0 || len(tools.MCPServers) > 0 || len(tools.FileSearch) > 0
 }
 
-// interactionModalities 是 response_modalities 取值对应的输出类型
 var interactionModalities = map[string]aistudio.ResponseModality{
 	"text":  aistudio.ResponseModalityText,
 	"image": aistudio.ResponseModalityImage,
 	"audio": aistudio.ResponseModalityAudio,
 }
 
-// applyLegacyOutput 映射 response_modalities、response_mime_type、safety_settings 与 generation_config.image_config，response_format 中的同项优先，给出 response_format 时不使用 response_mime_type
+// applyLegacyOutput 映射 response_modalities、response_mime_type、safety_settings 与 image_config
+// 与 response_format 同项冲突时以 response_format 为准，且存在 response_format 时忽略 response_mime_type
 func (request interactionRequest) applyLegacyOutput(generate *aistudio.GenerateRequest) error {
 	for _, name := range request.Modalities {
 		if strings.EqualFold(name, "video") {
@@ -508,10 +531,20 @@ func (request interactionRequest) applyLegacyOutput(generate *aistudio.GenerateR
 		generate.Config.ResponseMIMEType = request.MIME
 	}
 	if image := request.Generation.Image; image != nil {
-		config := aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize}
+		background, err := imageBackground(image.Background)
+		if err != nil {
+			return fmt.Errorf("generation_config.image_config: %w", err)
+		}
+		task, err := normalizeImageTask(image.Task)
+		if err != nil {
+			return fmt.Errorf("generation_config.image_config: %w", err)
+		}
+		config := aistudio.ImageConfig{AspectRatio: image.AspectRatio, ImageSize: image.ImageSize, Background: background, Task: task}
 		if format := generate.Config.ImageConfig; format != nil {
+			config.OutputMIME = cmp.Or(format.OutputMIME, config.OutputMIME)
 			config.AspectRatio = cmp.Or(format.AspectRatio, config.AspectRatio)
 			config.ImageSize = cmp.Or(format.ImageSize, config.ImageSize)
+			config.Background = cmp.Or(format.Background, config.Background)
 		}
 		generate.Config.ImageConfig = &config
 	}
@@ -555,7 +588,44 @@ func interactionToolChoice(raw json.RawMessage) (aistudio.ToolConfig, error) {
 	return aistudio.ToolConfig{Mode: mode, AllowedFunctionNames: names}, nil
 }
 
-// interactionContents 保留输入步骤顺序并合并同一角色的内容块
+// systemInputToolSteps 返回输入中带 removed_tools 或 added_tools 的 system_input 步骤
+func systemInputToolSteps(raw json.RawMessage) []json.RawMessage {
+	if !bytes.Contains(raw, []byte("system_input")) {
+		return nil
+	}
+	items, _ := interactionList[json.RawMessage](raw)
+	var steps []json.RawMessage
+	for _, item := range items {
+		var step struct {
+			Type    string            `json:"type"`
+			Removed []json.RawMessage `json:"removed_tools"`
+			Added   []json.RawMessage `json:"added_tools"`
+		}
+		if json.Unmarshal(item, &step) == nil && step.Type == "system_input" && len(step.Removed)+len(step.Added) > 0 {
+			steps = append(steps, item)
+		}
+	}
+	return steps
+}
+
+// systemInputTools 按顺序应用各 system_input 步骤的工具增删：每步先删 removed_tools 再加 added_tools
+// 按 (type, name) 匹配（函数与 mcp_server 以名称区分，无名工具按类唯一），重复加入时替换旧声明
+func systemInputTools(tools []interactionTool, steps []json.RawMessage) []interactionTool {
+	tools = slices.Clone(tools)
+	for _, raw := range steps {
+		var step interactionInput
+		_ = json.Unmarshal(raw, &step)
+		for _, removed := range slices.Concat(step.RemovedTools, step.AddedTools) {
+			tools = slices.DeleteFunc(tools, func(tool interactionTool) bool {
+				return tool.Type == removed.Type && tool.Name == removed.Name
+			})
+		}
+		tools = append(tools, step.AddedTools...)
+	}
+	return tools
+}
+
+// interactionContents 保留输入步骤顺序并合并同一角色的内容块；system_input 的 content 按对话中途的系统消息写成 system-reminder
 func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -569,6 +639,7 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 		return nil, fmt.Errorf("input: %w", err)
 	}
 	var contents []aistudio.Content
+	var reminders []aistudio.Part
 	pendingSignature := ""
 	// mcpFunctions 记录按函数调用发送的 MCP 调用 ID 与函数名
 	mcpFunctions := map[string]string{}
@@ -578,6 +649,18 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 		role := aistudio.RoleUser
 		var parts []aistudio.Part
 		switch item.Type {
+		case "system_input":
+			texts := make([]string, 0, len(item.Content))
+			for _, content := range item.Content {
+				if content.Type != "text" || content.Text == nil {
+					return nil, fmt.Errorf("system_input content must be text")
+				}
+				texts = append(texts, *content.Text)
+			}
+			if text := strings.Join(texts, "\n"); strings.TrimSpace(text) != "" {
+				reminders = addSystemReminder(contents, reminders, text)
+			}
+			continue
 		case "user_input", "model_output":
 			if item.Type == "model_output" {
 				role = aistudio.RoleAssistant
@@ -652,6 +735,10 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 			}
 			pendingSignature = ""
 		}
+		if len(reminders) > 0 && role != aistudio.RoleTool {
+			contents, reminders = appendWithReminders(contents, aistudio.Content{Role: role, Parts: parts}, reminders)
+			continue
+		}
 		if len(contents) > 0 && contents[len(contents)-1].Role == role {
 			contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, parts...)
 		} else {
@@ -661,10 +748,13 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 	if pendingSignature != "" && len(contents) > 0 && contents[len(contents)-1].Role == aistudio.RoleAssistant {
 		contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, aistudio.Part{ThoughtSignature: pendingSignature})
 	}
+	if len(reminders) > 0 {
+		contents = append(contents, aistudio.Content{Role: aistudio.RoleUser, Parts: reminders})
+	}
 	return contents, nil
 }
 
-// parts 复用 Gemini 的文本、媒体与文件输入映射
+// parts 复用 Gemini 的文本、媒体与文件输入映射，图片带 image_metadata 标注时附带角色说明
 func (content interactionInput) parts() ([]aistudio.Part, error) {
 	part := geminiPart{}
 	if content.Resolution != "" {
@@ -675,6 +765,25 @@ func (content interactionInput) parts() ([]aistudio.Part, error) {
 		if part.VideoMetadata, part.MediaProcessing, err = interactionVideoProcessing(content.Processing); err != nil {
 			return nil, err
 		}
+	}
+	roleNote := ""
+	for _, annotation := range content.Annotations {
+		if annotation.Type != "image_metadata" {
+			continue
+		}
+		note, err := imageRoleInstruction(annotation.ReferenceType)
+		if err != nil {
+			return nil, fmt.Errorf("annotations.image_metadata: %w", err)
+		}
+		if note != "" {
+			roleNote = note
+		}
+	}
+	appendRole := func(parts []aistudio.Part) []aistudio.Part {
+		if roleNote != "" {
+			return append(parts, aistudio.Part{Text: roleNote})
+		}
+		return parts
 	}
 	switch content.Type {
 	case "text":
@@ -702,9 +811,12 @@ func (content interactionInput) parts() ([]aistudio.Part, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s data: %w", content.Type, err)
 			}
+			if len(data) == 0 {
+				return nil, fmt.Errorf("%s data must not be empty", content.Type)
+			}
 			mimeType := content.MIME
 			if mimeType == "" {
-				mimeType = detectMediaType("", data)
+				mimeType = detectMediaType(content.Name, data)
 				if mimeType == "application/octet-stream" {
 					return nil, fmt.Errorf("%s content requires mime_type", content.Type)
 				}
@@ -714,20 +826,23 @@ func (content interactionInput) parts() ([]aistudio.Part, error) {
 			if part.MediaResolution != nil {
 				resolution = part.MediaResolution.Level
 			}
-			return []aistudio.Part{{
+			return appendRole([]aistudio.Part{{
 				InlineData:      aistudio.NewBlob(mediaType, data),
 				VideoMetadata:   (*aistudio.VideoMetadata)(part.VideoMetadata),
 				MediaProcessing: part.MediaProcessing,
 				DisplayName:     content.Name,
 				MediaResolution: resolution,
-			}}, nil
+			}}), nil
 		}
 		part.FileData = &geminiFilePart{MIMEType: content.audioMIME(content.MIME), FileURI: content.URI, DisplayName: content.Name}
 	default:
 		return nil, fmt.Errorf("unsupported input type %q", content.Type)
 	}
 	parts, _, err := mapGeminiParts([]geminiPart{part})
-	return parts, err
+	if err != nil {
+		return nil, err
+	}
+	return appendRole(parts), nil
 }
 
 // audioMIME 把音频内容块的 sample_rate 与 channels 写入 MIME 参数，MIME 已带同名参数时保留原值
@@ -792,7 +907,6 @@ func interactionSpeech(raw json.RawMessage) (*aistudio.SpeechConfig, error) {
 	return speech, nil
 }
 
-// imageMIME 返回图片返回配置要求的 MIME 类型
 func (request interactionRequest) imageMIME() string {
 	formats, _ := interactionList[interactionFormat](request.Formats)
 	for _, format := range formats {
@@ -842,7 +956,8 @@ func (audio outputAudioFormat) container() string {
 	return "pcm"
 }
 
-// encode 把上游 PCM 或 MP3 音频转换为请求的编码与采样率，编码与采样率已经一致时保留原始数据，其他编码原样返回
+// encode 将上游 PCM/WAV/MP3 音频转换为目标编码、采样率与码率，其余 MIME 原样透传
+// 编码与采样率（MP3 还须未指定码率）已一致时直接复用原字节
 func (audio outputAudioFormat) encode(media aistudio.Blob) (aistudio.Blob, error) {
 	baseType, _, _ := mime.ParseMediaType(media.MIME)
 	if baseType != "audio/l16" && baseType != "audio/wav" && baseType != "audio/x-wav" && baseType != "audio/mpeg" {

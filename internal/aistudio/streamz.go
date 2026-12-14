@@ -17,11 +17,12 @@ const (
 	streamzSource = 1828
 	// streamzClientVersion 是官网 BotGuard 包装层上报 client streamz 时声明的客户端版本
 	streamzClientVersion = "53"
-	// streamzInterval 是官网 client streamz 定时上报积攒记录的周期
-	streamzInterval = 30 * time.Second
 	// streamzMachineKey 是官网 BotGuard 包装层未配置时的 mk 标签
 	streamzMachineKey = "_"
 )
+
+// streamzInterval 是官网 client streamz 定时上报积攒记录的周期
+var streamzInterval = 30 * time.Second
 
 // streamzMetric 是官网 BotGuard 包装层登记的一个 client streamz 指标：counter 为计数，否则为逐次记录的分布
 type streamzMetric struct {
@@ -133,7 +134,8 @@ func streamzMetricsJSON(records []streamzRecord) string {
 	return string(encoded)
 }
 
-// streamzBody 按官网 play.google.com/log 正文形状编码一次 1828 上报，offset 为本地时区相对 UTC 的秒数
+// streamzBody 按官网 play.google.com/log 正文形状编码一次 1828 上报
+// offset 为本地时区相对 UTC 的秒数（event[14] 取负值对齐 JS getTimezoneOffset）；event[0/7/20] 分别为毫秒时间戳、指标 JSON 与序号
 func streamzBody(records []streamzRecord, locale string, offset int, seq int, now time.Time) []byte {
 	millis := now.UnixMilli()
 	event := make([]any, 21)
@@ -145,30 +147,38 @@ func streamzBody(records []streamzRecord, locale string, offset int, seq int, no
 	return body
 }
 
-// streamzReporter 是官网一个 BotGuard 包装层 logger 的 1828 上报通道：记录积攒到上报时一次发出，序号从 1 开始逐次加 1，并按 streamzInterval 定时上报积攒的记录
+// streamzReporter 是官网 BotGuard 包装层 logger 的 1828 上报通道
+// 记录积攒到上报时合并发出，序号从 1 递增，并按 streamzInterval 定时上报
+// 并发与锁序：flushMu 串行化上报并保护 closed（持有期间执行 take/send）；mu 保护 pending 与 seq；必须先 flushMu 后 mu
 type streamzReporter struct {
 	mu      sync.Mutex
+	flushMu sync.Mutex
 	pending []streamzRecord
 	seq     int
+	closed  bool
 	// take 从 VM 取出宿主记录的 BotGuard 指标，WAA 服务的 logger 没有 VM 时为 nil
 	take   func(context.Context) ([]waa.BotGuardMetric, error)
 	send   func([]byte)
 	locale string
 	zone   *time.Location
 	stop   chan struct{}
+	done   chan struct{}
+	cancel context.CancelFunc
 	once   sync.Once
 }
 
-// newStreamzReporter 创建上报通道并启动定时上报
+// newStreamzReporter 创建上报通道并启动后台定时协程，调用方结束时须调用 close 停止并刷出余量
 func newStreamzReporter(locale string, zone *time.Location, send func([]byte), take func(context.Context) ([]waa.BotGuardMetric, error)) *streamzReporter {
-	reporter := &streamzReporter{take: take, send: send, locale: locale, zone: zone, stop: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	reporter := &streamzReporter{take: take, send: send, locale: locale, zone: zone, stop: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
 	go func() {
+		defer close(reporter.done)
 		ticker := time.NewTicker(streamzInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				reporter.flush(context.Background())
+				reporter.flush(ctx)
 			case <-reporter.stop:
 				return
 			}
@@ -177,7 +187,7 @@ func newStreamzReporter(locale string, zone *time.Location, send func([]byte), t
 	return reporter
 }
 
-// record 积攒待上报的记录
+// record 并发安全地追加待上报记录
 func (reporter *streamzReporter) record(records ...streamzRecord) {
 	reporter.mu.Lock()
 	reporter.pending = append(reporter.pending, records...)
@@ -186,13 +196,22 @@ func (reporter *streamzReporter) record(records ...streamzRecord) {
 
 // flush 取出 VM 中新记录的指标，与积攒的记录一起作为下一个序号上报，没有记录时不发送
 func (reporter *streamzReporter) flush(ctx context.Context) {
+	reporter.flushMu.Lock()
+	defer reporter.flushMu.Unlock()
+	if reporter.closed {
+		return
+	}
+	reporter.flushLocked(ctx)
+}
+
+func (reporter *streamzReporter) flushLocked(ctx context.Context) {
 	if reporter.take != nil {
-		metrics, err := reporter.take(ctx)
-		if err != nil {
-			return
-		}
-		for _, metric := range metrics {
-			reporter.record(streamzRecordOf(metric))
+		if metrics, err := reporter.take(ctx); err == nil && len(metrics) > 0 {
+			batch := make([]streamzRecord, len(metrics))
+			for index, metric := range metrics {
+				batch[index] = streamzRecordOf(metric)
+			}
+			reporter.record(batch...)
 		}
 	}
 	reporter.mu.Lock()
@@ -210,7 +229,17 @@ func (reporter *streamzReporter) flush(ctx context.Context) {
 	reporter.send(streamzBody(records, reporter.locale, offset, seq, now))
 }
 
-// close 停止定时上报
+// close 停止定时上报、等待后台协程退出并把尚未发出的记录作为最后一批发出
 func (reporter *streamzReporter) close() {
-	reporter.once.Do(func() { close(reporter.stop) })
+	reporter.once.Do(func() {
+		close(reporter.stop)
+		reporter.cancel()
+		<-reporter.done
+		reporter.flushMu.Lock()
+		defer reporter.flushMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		reporter.flushLocked(ctx)
+		reporter.closed = true
+	})
 }
