@@ -2469,16 +2469,25 @@ func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, 
 	return &chatTab{contextID: contextID, page: loaded.page, model: loaded.model}, nil
 }
 
-// releaseChat 结束标签页上的一轮对话：保留当前对话供多轮原地续聊，不再在每轮结束后自动点击 New chat 清空页面
-func (worker *Worker) releaseChat(tab *chatTab, _ bool) {
+// releaseChat 结束标签页上的一轮对话：保留当前对话供多轮原地续聊，不再在每轮结束后自动点击 New chat 清空页面；
+// 普通回答成功结束后按克制概率异步安排一次空闲阅读浏览
+func (worker *Worker) releaseChat(tab *chatTab, canRead bool) {
 	worker.mu.Lock()
 	stopIdlePrepare(tab)
 	tab.busy = false
+	var readContents []json.RawMessage
+	if canRead && !worker.closed && !tab.dirty && tab.awaitingFunctionUntil.IsZero() &&
+		(worker.tabs[tab.contextID] == nil || !worker.tabs[tab.contextID].retired) {
+		readContents = tab.contents
+	}
 	worker.scheduleExtraTabReclaim(tab)
 	worker.syncReadyPages()
 	worker.notifyChats()
 	worker.mu.Unlock()
 	worker.finishRequest(tab.contextID)
+	if len(readContents) > 0 {
+		worker.maybeSchedulePostTurnReading(tab, readContents)
+	}
 }
 
 // triggerIdlePrepare 在标签页完全空闲且无前台等待时启动可中断的后台准备（预装桥、切模型、预聚焦与预悬停 Run）
