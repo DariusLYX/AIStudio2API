@@ -29,6 +29,9 @@ const aiStudioOrigin = "https://aistudio.google.com"
 
 const generateContentPath = "/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent"
 
+// directGenerateMark 是 SendProtected 发出的 GenerateContent 在页面 XHR 的 Content-Type 值后追加的参数，浏览器桥在请求发出前删去，不发往上游
+const directGenerateMark = "; aistudio2api-direct=1"
+
 // collectedBodyLimit 为 BiDi 数据收集器保存单个响应正文的字节上限
 const collectedBodyLimit = 20_000_000
 
@@ -51,11 +54,10 @@ var publicHeaderNames = []string{
 //     共享宿主模式下改由 host.frameMu 接管并保护 workerBoosts（host/userContext/userContextID 启动后不变）
 //   - genRouteMu：保护 genRouteChanged、directGen、armedGen（同标签页界面 Generate 与 SendProtected 互斥）
 //   - bridgeInitMu：串行化主窗口常驻流式响应桥的首次安装
-//   - bridgeDirectMu：串行化主窗口桥就绪切换与 directAllowed 增减同步
 //   - bridgeMu：保护 bridgeStreams 与 bridgeCancel
 //
 // 跨锁顺序：inputMu → frameMu / host.frameMu → mu；
-// inputMu → bridgeInitMu → bridgeDirectMu → genRouteMu / mu；
+// inputMu → bridgeInitMu → genRouteMu / mu；
 // bridgeInitMu → bridgeMu；mu、genRouteMu 与 bridgeMu 为叶锁，持有期间不再获取其余锁
 type Worker struct {
 	mu         sync.Mutex
@@ -121,8 +123,7 @@ type Worker struct {
 	// directGen 记录各标签页正在经 SendProtected 直接发出的 GenerateContent 请求数
 	directGen map[string]int
 	// armedGen 记录各标签页当前已登记等待界面 GenerateContent 发出的状态
-	armedGen       map[string]bool
-	bridgeDirectMu sync.Mutex
+	armedGen map[string]bool
 	// chromeCtxID 缓存浏览器主窗口界面层的 BiDi context ID
 	chromeCtxID string
 	// chromeSubscribed 表示已为浏览器主窗口订阅 script.message
@@ -143,6 +144,8 @@ type Worker struct {
 	// userContext 与 userContextID 为共享宿主上本账户容器的 BiDi UUID 与 Firefox 内部编号（slot 0 为空/0）
 	userContext       string
 	userContextID     uint32
+	windowOuterW      int
+	windowOuterH      int
 	containerPrefKeys []string
 	proxyRelay        *proxydial.Relay
 	// workerBoosts 记录本账户在共享宿主上的活跃提帧计数，由 host.frameMu 保护
@@ -400,61 +403,93 @@ func (worker *Worker) minimizeMemory() {
 
 // boostFrames 在无头 Worker 界面操作期间恢复目标窗口图层绘制（始终保持原生 60Hz，不修改 frame-rate-divisor）。
 // 返回的释放函数幂等；本账户全部并发操作与活跃请求结束后，延迟 idleRenderSuspendDelay 再暂停 renderLayers。
+// 共享宿主模式下在 host.frameMu 内维护计数与定时器，BiDi IPC 在锁外执行。
 func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 	if !worker.options.Headless || worker.options.liveView {
 		return func() {}, nil
 	}
 	if host := worker.host; host != nil {
+		var needWorker bool
+		var ctxID string
 		host.frameMu.Lock()
-		defer host.frameMu.Unlock()
 		if host.frameClosed || worker.frameClosed {
+			host.frameMu.Unlock()
 			return func() {}, nil
 		}
 		if worker.workerBoosts == 0 {
+			needWorker = true
 			worker.stopIdleRenderLocked()
 			worker.mu.Lock()
-			ctxID := worker.contextID
+			ctxID = worker.contextID
 			worker.mu.Unlock()
-			if _, err := worker.evalRenderChrome(ctx, keepFullRefreshRateExpr(worker.userContextID, ctxID, true)); err != nil {
-				return nil, fmt.Errorf("恢复 Camoufox 图层绘制: %w", err)
+		}
+		if host.frameBoosts == 0 {
+			if host.idle != nil {
+				host.idle.Stop()
 			}
-			if host.frameBoosts == 0 {
-				if host.idle != nil {
-					host.idle.Stop()
-				}
-				if host.settle != nil && host.settle.Stop() {
-					host.minimizePending = true
-				}
+			if host.settle != nil && host.settle.Stop() {
+				host.minimizePending = true
 			}
 		}
 		worker.workerBoosts++
 		host.frameBoosts++
+		host.frameMu.Unlock()
+
+		if needWorker {
+			applyCtx, cancelApply := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_, err := worker.evalRenderChrome(applyCtx, keepFullRefreshRateExpr(worker.userContextID, ctxID, true))
+			cancelApply()
+			if err != nil {
+				host.frameMu.Lock()
+				worker.workerBoosts--
+				host.frameBoosts--
+				if !host.frameClosed && !worker.frameClosed {
+					if worker.workerBoosts == 0 {
+						worker.scheduleIdleRenderLocked()
+					}
+					if host.frameBoosts == 0 {
+						if host.minimizePending {
+							if host.settle != nil {
+								host.settle.Reset(readyMinimizeDelay)
+							} else {
+								host.settle = time.AfterFunc(readyMinimizeDelay, host.minimizeMemory)
+							}
+						}
+						if host.idle != nil {
+							host.idle.Reset(idleMinimizeDelay)
+						}
+					}
+				}
+				host.frameMu.Unlock()
+				return nil, fmt.Errorf("恢复 Camoufox 图层绘制: %w", err)
+			}
+		}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
 				host.frameMu.Lock()
-				defer host.frameMu.Unlock()
 				worker.workerBoosts--
 				host.frameBoosts--
 				if host.frameClosed {
+					host.frameMu.Unlock()
 					return
 				}
-				if worker.workerBoosts == 0 {
+				if worker.workerBoosts == 0 && !worker.frameClosed {
 					worker.scheduleIdleRenderLocked()
 				}
-				if host.frameBoosts > 0 {
-					return
-				}
-				if host.minimizePending {
-					if host.settle != nil {
-						host.settle.Reset(readyMinimizeDelay)
-					} else {
-						host.settle = time.AfterFunc(readyMinimizeDelay, host.minimizeMemory)
+				if host.frameBoosts == 0 {
+					if host.minimizePending {
+						if host.settle != nil {
+							host.settle.Reset(readyMinimizeDelay)
+						} else {
+							host.settle = time.AfterFunc(readyMinimizeDelay, host.minimizeMemory)
+						}
+					}
+					if host.idle != nil {
+						host.idle.Reset(idleMinimizeDelay)
 					}
 				}
-				if host.idle != nil {
-					host.idle.Reset(idleMinimizeDelay)
-				}
+				host.frameMu.Unlock()
 			})
 		}, nil
 	}
@@ -516,7 +551,7 @@ func (worker *Worker) unboostAfter(unboost func(), delay time.Duration) {
 			return
 		}
 		if host.unboostTimers == nil {
-			host.unboostTimers = make(map[*time.Timer]struct{})
+			host.unboostTimers = make(map[*time.Timer]pendingUnboost)
 		}
 		var timer *time.Timer
 		timer = time.AfterFunc(delay, func() {
@@ -528,7 +563,7 @@ func (worker *Worker) unboostAfter(unboost func(), delay time.Duration) {
 				unboost()
 			}
 		})
-		host.unboostTimers[timer] = struct{}{}
+		host.unboostTimers[timer] = pendingUnboost{worker: worker, unboost: unboost}
 		host.frameMu.Unlock()
 		return
 	}
@@ -579,7 +614,7 @@ func (worker *Worker) bindOwnChromeContext(ctx context.Context, contentCtxID str
 	if worker.host == nil || contentCtxID == "" {
 		return nil
 	}
-	res, err := worker.host.chromeEvaluate(ctx, fmt.Sprintf(`(() => {
+	expr := fmt.Sprintf(`(() => {
   try {
     const { NavigableManager } = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
     for (const win of Services.wm.getEnumerator("navigator:browser")) {
@@ -588,17 +623,18 @@ func (worker *Worker) bindOwnChromeContext(ctx context.Context, contentCtxID str
     }
   } catch {}
   return "";
-})()`, contentCtxID))
+})()`, contentCtxID)
+	res, err := worker.host.chromeEvaluate(ctx, expr)
 	if err != nil {
 		return err
 	}
-	id, _ := res["value"].(string)
-	if id != "" {
+	if id, _ := res["value"].(string); id != "" {
 		worker.mu.Lock()
 		worker.chromeCtxID = id
 		worker.mu.Unlock()
+		return nil
 	}
-	return nil
+	return errors.New("Camoufox BiDi 没有浏览器主窗口")
 }
 
 // chromeContext 返回当前 Worker 所属浏览器窗口界面层的 BiDi context ID，首次查询后缓存在 Worker 上
@@ -1463,7 +1499,7 @@ type chromeCookiePayload struct {
 
 // installCookiesChrome 在浏览器主窗口一次 XPCOM 调用中按顺序批量写入 Cookie 与对应站点的 storageAccessAPI 权限
 // 直接调用 Services.cookies.add，避免加载 WebDriver BiDi storage/network 模块
-func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storageCookie, origins []string) error {
+func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storageCookie, origins []string, focusBrowser bool) error {
 	if len(origins) == 0 {
 		origins = []string{aiStudioOrigin}
 	}
@@ -1507,6 +1543,10 @@ func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storag
 	encodedOrigins, err := json.Marshal(origins)
 	if err != nil {
 		return err
+	}
+	focusExpr := ""
+	if focusBrowser && worker.options.Headless && !worker.options.liveView && worker.host == nil {
+		focusExpr = "\n  try { Services.focus.activeWindow = window; gBrowser?.selectedBrowser?.focus(); } catch {}"
 	}
 	expression := fmt.Sprintf(`(() => {
   const cookies = %s;
@@ -1557,7 +1597,7 @@ func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storag
       }
       throw err;
     }
-  }`+grantInteractionPermissionsBodyJS+`
+  }`+grantInteractionPermissionsBodyJS+focusExpr+`
   return JSON.stringify(skipped);
 })()`, encodedCookies, worker.userContextID, worker.userContextID, encodedOrigins)
 	res, err := worker.chromeEvaluate(ctx, expression)
@@ -1581,11 +1621,11 @@ func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storag
 }
 
 // applyCookies 按顺序写入 Cookie 并记录与写入对应站点的 Firefox 交互权限，供启动恢复与运行期 SetCookies 共用
-func (worker *Worker) applyCookies(ctx context.Context, client *bidiClient, useChrome bool, cookies []storageCookie) error {
+func (worker *Worker) applyCookies(ctx context.Context, client *bidiClient, useChrome bool, cookies []storageCookie, focusBrowser bool) error {
 	origins := cookieInteractionOrigins(cookies)
 	worker.recordInteractionOrigins(origins)
 	if useChrome {
-		return worker.installCookiesChrome(ctx, cookies, origins)
+		return worker.installCookiesChrome(ctx, cookies, origins, focusBrowser)
 	}
 	if err := client.installCookiesForContext(ctx, cookies, worker.userContext); err != nil {
 		return err
@@ -1598,7 +1638,7 @@ func (worker *Worker) restoreCookies(ctx context.Context, cookies []storageCooki
 	for index, cookie := range cookies {
 		worker.cookieOrder[cookie.key()] = index
 	}
-	return worker.applyCookies(ctx, worker.client, chromeSystemAccess(worker.options), cookies)
+	return worker.applyCookies(ctx, worker.client, chromeSystemAccess(worker.options), cookies, true)
 }
 
 // openSharedAccountContext 在共享宿主中为当前账户打开独立顶层窗口；首个账户复用启动自带窗口并关闭空白页
@@ -1616,7 +1656,10 @@ func (worker *Worker) openSharedAccountContext(ctx context.Context) (string, err
 		}
 		worker.client.setContextBehavior(createdID, worker.rhythm, worker.profile.Pointer)
 		worker.setSelected(createdID)
-		_ = worker.bindOwnChromeContext(ctx, createdID)
+		if err := worker.bindOwnChromeContext(ctx, createdID); err != nil {
+			return "", errors.Join(err, worker.closeTab(createdID))
+		}
+		worker.sizeHeadedSharedWindow(ctx)
 		closeCtx, cancelClose := context.WithTimeout(ctx, 5*time.Second)
 		_, _ = worker.client.command(closeCtx, "browsingContext.close", map[string]any{"context": blankID})
 		cancelClose()
@@ -1627,8 +1670,26 @@ func (worker *Worker) openSharedAccountContext(ctx context.Context) (string, err
 		return "", err
 	}
 	worker.setSelected(createdID)
-	_ = worker.bindOwnChromeContext(ctx, createdID)
+	if err := worker.bindOwnChromeContext(ctx, createdID); err != nil {
+		return "", errors.Join(err, worker.closeTab(createdID))
+	}
+	worker.sizeHeadedSharedWindow(ctx)
 	return createdID, nil
+}
+
+// sizeHeadedSharedWindow 在共享有头模式下将当前账户的顶层窗口尺寸设为账户指纹外框
+func (worker *Worker) sizeHeadedSharedWindow(ctx context.Context) {
+	if worker.options.Headless || worker.windowOuterW <= 0 || worker.windowOuterH <= 0 {
+		return
+	}
+	expr := fmt.Sprintf(`(() => {
+  try {
+    const w = Math.min(%d, window.screen?.availWidth || %d);
+    const h = Math.min(%d, window.screen?.availHeight || %d);
+    if (w > 0 && h > 0) window.resizeTo(w, h);
+  } catch {}
+})()`, worker.windowOuterW, worker.windowOuterW, worker.windowOuterH, worker.windowOuterH)
+	_, _ = worker.chromeEvaluate(ctx, expr)
 }
 
 func (worker *Worker) bootstrap(ctx context.Context, options Options, storage storageState) error {

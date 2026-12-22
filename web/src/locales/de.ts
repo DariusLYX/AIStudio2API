@@ -221,6 +221,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': 'Alle auswählen',
   'accounts.deselectAll': 'Auswahl aufheben',
   'accounts.reason': 'Grund',
+  'accounts.verifyCheckFailed': 'Prüfung fehlgeschlagen',
+  'accounts.verifyCheckNext':
+    'Schließen Sie nach Abschluss der Bestätigung das Fenster, dann wird das Konto erneut geprüft. Sie können die Aufgabe auch abbrechen, auf der AI-Studio-Website bestätigen und dieses Konto dann auf der Kontenseite aktualisieren',
   'accounts.refresh': 'Jetzt aktualisieren',
   'accounts.refreshAll': 'Alle aktualisieren',
   'accounts.refreshed': '{name} aktualisiert: Abo {tier}, {models} Modelle',
@@ -612,11 +615,9 @@ export const messages: Record<TranslationKey, string> = {
     'Dieses Gerät hat keine grafische Oberfläche (z. B. Linux ohne Desktop oder Docker); die Browser laufen trotzdem headless',
   'settings.camoufoxBrowserMode': 'Browser-Instanzen',
   'settings.camoufoxBrowserModeHelp':
-    '„Einer pro Konto“ (Standard) öffnet für jedes Konto einen eigenen Browser. „Einen Browser teilen“ führt die Konten voneinander getrennt in einem gemeinsamen Browser aus; ab 3 Konten startet das schneller und braucht weniger Arbeitsspeicher, aber wenn mehrere Anfragen gleichzeitig laufen, sind die Antworten langsamer als bei „Einer pro Konto“. Bei 1 bis 2 Konten ist „Einer pro Konto“ sparsamer',
+    '„Einer pro Konto“ (Standard) öffnet für jedes Konto einen eigenen Browser. „Einen Browser teilen“ führt die Konten voneinander getrennt in einem gemeinsamen Browser aus (bei aktivem sichtbarem Browserfenster erhält jedes Konto weiterhin ein eigenes Fenster); ab 3 Konten startet das schneller und braucht weniger Arbeitsspeicher. Bei 1 bis 2 Konten ist „Einer pro Konto“ sparsamer',
   'settings.camoufoxBrowserModeIsolated': 'Einer pro Konto',
   'settings.camoufoxBrowserModeShared': 'Einen Browser teilen',
-  'settings.camoufoxBrowserModeHeadedNote':
-    'Im Headed-Modus nutzt jedes Konto einen eigenen Browser; diese Einstellung wirkt dann nicht',
   'settings.helpFor': 'Info zu {label}',
   'settings.section.runtime': 'Laufzeit & Kanäle',
   'settings.section.models': 'Modelle & Protokolle',
@@ -640,6 +641,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': 'Unbegrenzt',
   'settings.maxQuotaSwitchesCount': 'Anzahl der Wechsel',
   'settings.maxQuotaSwitchesUnit': 'Wechsel',
+  'settings.fileSharing': 'Freigabelinks',
+  'settings.fileSharingHelp':
+    'Eingeschaltet werden hochgeladene Dateien und generierte Videos auf „Jeder, der über den Link verfügt, kann ansehen“ gesetzt, und das Ergebnis enthält einen Google Drive-Link, der sich ohne Anmeldung ansehen oder abspielen lässt. Eine einzelne Anfrage kann share=true oder share=false angeben; ausgeschaltet wird nichts freigegeben und Anfragen mit share=true schlagen fehl',
+  'settings.fileSharingUploads': 'Hochgeladene Dateien',
+  'settings.fileSharingVideos': 'Generierte Videos',
+  'settings.maxHighDemandSwitches': 'Kontowechsel-Limit bei hoher Auslastung',
+  'settings.maxHighDemandSwitchesHelp':
+    'Wie oft eine Anfrage das Konto wechseln darf, wenn Google 503 zurückgibt (das Modell ist stark ausgelastet). Entspricht es dem Kontowechsel-Limit, teilen sich beide Fehlerarten einen Zähler; 0 gibt den 503 ohne Wechsel an den Client zurück',
+  'settings.maxHighDemandSwitchesShared': 'Wie Kontowechsel-Limit',
   'settings.accountSwitchInterval': 'Mindestabstand zwischen Kontowechseln',
   'settings.accountSwitchIntervalHelp':
     'Wechselt eine Anfrage das Konto, wartet das nächste Konto mindestens so lange, bevor es Google kontaktiert, damit eine Anfrage nicht in Sekunden alle Konten aufbraucht',
@@ -802,6 +812,8 @@ export const messages: Record<TranslationKey, string> = {
   'pg.branchOf': 'Zweig von {title}',
   'pg.camera': 'Kamera',
   'pg.cameraDenied': 'Kein Zugriff auf die Kamera',
+  'pg.attachmentMissing':
+    'Dieser Anhang ist nicht mehr verfügbar. Bitte laden Sie ihn erneut hoch.',
   'pg.capture': 'Aufnehmen',
   'pg.categoryAgents': 'Agents',
   'pg.categoryAll': 'Alle',
@@ -2226,7 +2238,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.section.service': 'Dienst',
   'settings.section.capacity': 'Kapazität',
   'settings.section.network': 'Netzwerk',
-  'settings.section.security': 'Sicherheit und Protokollierung',
+  'settings.section.security': 'Sicherheit & Protokolle',
   'settings.section.sillytavern': 'For SillyTavern',
   'settings.replyTool': 'Antwort-Tool gegen Abbrüche',
   'settings.replyToolHelp':
@@ -2234,7 +2246,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.thinkingGuard': 'Denkphase-Filterschutz',
   'settings.thinkingGuardHelp':
     'Für Rollenspiele: Hält die interne Denkphase kurz und abstrakt ohne Wiederholung sensibler Begriffe und begrenzt die Denkintensität auf niedrig, um Filterabbrüche während der Denkphase zu verringern; kombinierbar mit Nachrichtenumschreibung und Antwort-Tool',
-  'settings.userMessageRewrite': 'Benutzernachrichten umschreiben',
+  'settings.userMessageRewrite': 'Nutzernachrichten ändern',
   'settings.userMessageRewriteHelp':
     'Wandelt chinesischen Text in Benutzernachrichten vor dem Senden in traditionelles Chinesisch oder Mars-Schrift um (Verlauf des Modells bleibt unverändert) und weist das Modell an, standardmäßig auf vereinfachtem Chinesisch zu antworten',
   'settings.userMessageRewriteOff': 'Aus',
@@ -2273,7 +2285,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': 'Konten suchen',
   'settings.accountNone': 'Keine passenden Konten',
   'settings.keyAccountsClear': 'Alle Konten verwenden',
-  'settings.hedgeModelsNone': 'Kein Modell ausgewählt',
+  'settings.hedgeModelsNone': 'Modelle mit automatischer Fortsetzung',
   'settings.hedgeModelsSome': 'Ausgewählte Modelle',
   'settings.modelSearch': 'Modelle suchen',
   'settings.modelNone': 'Keine passenden Modelle',
@@ -2330,6 +2342,11 @@ export const messages: Record<TranslationKey, string> = {
     'Sendet beim Warten alle 10 Sekunden einen Zeilenumbruch, damit Reverse-Proxys die Verbindung offen halten',
   'settings.fakeStreamHelp':
     'Streaming-Anfragen streamen erst das fertige Ergebnis, senden beim Warten Heartbeats und wiederholen Fehler mit einem anderen Konto',
+  'settings.outputContinuationStep': 'Rundenlimit für lange Ausgaben',
+  'settings.outputContinuationStepHelp':
+    'Maximale Ausgabe-Tokens pro Runde; längere Ausgaben werden automatisch in der nächsten Runde fortgesetzt. AI Studio verwendet 32768',
+  'settings.outputContinuationStepOfficial': '32768 (wie AI Studio)',
+  'settings.outputContinuationStepPresets': 'Voreinstellung wählen',
   'settings.youtubeLinksHelp':
     'YouTube-Links im Text von Nutzernachrichten werden als Video an das Modell gesendet',
   'settings.initTimeoutHelp': 'Maximale Dauer der WAA-Initialisierung pro Konto.',
@@ -2452,6 +2469,15 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     'Erfolgreich ÷ (Anfragen − Abbrüche durch den Client). Toolaufrufe, erreichte Ausgabelimits und Abbrüche im Upstream zählen als erfolgreich',
   'usage.tokens': 'Tokens',
+  'usage.upstreamCalls': 'Upstream-Aufrufe',
+  'usage.upstreamCallsHelp':
+    'An AI Studio gesendete Generierungsaufrufe, einschließlich jedes erneuten Versuchs mit einem anderen Konto nach einem Fehler und jeder Ersatzanfrage, gezählt für das jeweils verwendete Konto',
+  'usage.upstreamRate': 'Upstream-Erfolg',
+  'usage.upstreamRateHelp':
+    'Anteil erfolgreicher Upstream-Aufrufe, abgebrochene Aufrufe nicht mitgezählt',
+  'usage.searches': 'Suchen',
+  'usage.searchesHelp':
+    'Anfragen, bei denen die Google-Suche ausgeführt wurde (die Antwort enthält Suchquellen)',
   'usage.throughput': 'Aktueller Durchsatz',
   'usage.throughputHelp':
     'Durchschnittlich pro Minute abgeschlossene Anfragen und Tokens in den letzten {minutes} Minuten',
@@ -2538,7 +2564,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.help':
     'Diese Ansicht zeigt die Aufzeichnungen des Dienstes: Die heutigen Anfragen zählen ab Mitternacht pazifischer Zeit (Kontingenttag); Cooldowns und Ausschöpfung stammen aus Limitfehlern des Upstreams, und Konten nehmen zum Zurücksetzungszeitpunkt automatisch wieder an der Auswahl teil; Tageslimits werden um Mitternacht pazifischer Zeit zurückgesetzt, Tariflimits zu dem vom Upstream genannten Zeitpunkt. Sind alle Konten eingeschränkt, gehen Anfragen trotzdem der Reihe nach an die eingeschränkten Konten, und kürzere Anfragen können durchlaufen.',
   'quota.quotaDay': 'Kontingenttag ab {start}; Tageslimits zurück {reset} ({relative})',
-  'quota.accounts': '{total} Konten, {usable} können Anfragen annehmen',
   'quota.legend': 'Legende',
   'quota.view': 'Ansicht',
   'quota.byModel': 'Nach Modell',
@@ -2547,15 +2572,13 @@ export const messages: Record<TranslationKey, string> = {
   'quota.account': 'Konto',
   'quota.available': 'Verfügbare Konten',
   'quota.availableModels': 'Verfügbare Modelle',
-  'quota.recovery': 'Nächste Zurücksetzung',
+  'quota.recovery': 'Wieder verfügbar',
   'quota.statusAvailable': 'Verfügbar',
-  'quota.statusCooling': 'Im Cooldown',
+  'quota.statusCooling': 'Cooldown',
   'quota.statusExhausted': 'Ausgeschöpft',
   'quota.statusUnavailable': 'Nicht verfügbar',
   'quota.barHelp':
     'Verfügbar {available} · Im Cooldown {cooling} · Ausgeschöpft {exhausted} · Nicht verfügbar {unavailable}',
-  'quota.recoversAt': 'Zurück {time}',
-  'quota.accountToday': 'Heute {count} Anfragen',
   'quota.othersAvailable': '{count} weitere Konten verfügbar',
   'quota.othersUnavailable': '{count} Konten nicht verfügbar ({states})',
   'quota.othersModels': '{count} weitere Modelle verfügbar',
@@ -2565,7 +2588,7 @@ export const messages: Record<TranslationKey, string> = {
   'quota.idle': 'Heute noch keine Anfragen und keine Konten im Cooldown oder ausgeschöpft',
   'quota.noAccounts':
     'Noch keine Konten. Nach dem Hinzufügen zeigt diese Ansicht, wie viele Konten jedem Modell heute noch zur Verfügung stehen',
-  'quota.pairsFailed': 'Heutige Nutzung konnte nicht geladen werden: {detail}',
+  'quota.runwayApprox': 'ca. {duration}',
   'quota.showQuotaDay': 'Zeitraum dieser Seite auf den Kontingenttag setzen',
   'app.panelCrashed':
     'Auf dieser Seite ist ein Fehler aufgetreten. Wechseln Sie die Seite oder laden Sie den Browser neu und versuchen Sie es erneut',
@@ -2874,4 +2897,55 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.liveStandard':
     'Standard-Live-WebSocket der Gemini API für die offiziellen SDKs öffnen',
   'access.ep.robotics': 'Gemini-Robotics-WebSocket-Stream öffnen',
+  'settings.modelGroups': 'Modellgruppen',
+  'settings.addModelGroup': 'Modellgruppe hinzufügen',
+  'quota.todayUsed': 'Heute',
+  'quota.estRemaining': 'Gesch. Rest',
+  'channel.search': 'Suche',
+  'quota.reqCount': '{count} Anfr.',
+  'settings.camoufoxMismatch':
+    'Weicht von der integrierten Version (Firefox {major}) ab; nicht empfohlen',
+  'settings.camoufoxUnavailableCount': '{count} Funktionen nicht verfügbar',
+  'settings.camoufoxImpactShared': 'Der gemeinsame Browsermodus ist nicht verfügbar',
+  'settings.camoufoxImpactIdle': 'Die CPU-Einsparung im Leerlauf greift nicht',
+  'settings.camoufoxImpactAntidetect': '{count} Anti-Erkennungs-Korrekturen fehlen',
+  'settings.camoufoxNotRecommended': 'Nicht empfohlen',
+  'settings.camoufoxSharedUnavailable':
+    'Die gewählte Camoufox-Version unterstützt keinen gemeinsamen Browser. Wechsle zurück zur integrierten Version oder nutze einen Browser pro Konto',
+  'settings.modelGroupsHelp':
+    'Der Gruppenname lässt sich direkt als Modell aufrufen, z. B. die Gruppe daily-pool mit gemini-3.8-flash und gemini-4-hydrogen per model=daily-pool. Mitglieder werden der Reihe nach genutzt: das nächste erst, wenn das vorige auf dem aktuellen Konto ausgeschöpft ist, und das Konto wechselt erst, wenn alle ausgeschöpft sind. Antworten nennen das tatsächlich genutzte Modell. Gilt nach dem Speichern für neue Anfragen',
+  'settings.camoufoxSource': 'Camoufox-Version',
+  'settings.camoufoxSourceHelp':
+    'Standardmäßig wird die integrierte Version verwendet; sie entspricht der offiziellen Website und ist mit dieser Version getestet. Du kannst auf eine Kopie auf diesem Computer, einen eigenen Pfad oder eine andere heruntergeladene Version wechseln; andere Versionen als die integrierte werden nicht empfohlen. Mit „Integriert“ wechselst du zurück. Gilt nach Stoppen und Neustarten des Generierungsdienstes',
+  'settings.camoufoxSourceBuiltin': 'Integriert',
+  'settings.camoufoxSourceLocal': 'Lokal',
+  'settings.camoufoxSourcePath': 'Pfad',
+  'settings.camoufoxSourceDownload': 'Download',
+  'settings.camoufoxUsingBuiltin': 'Verwendet integrierte Version {version}',
+  'settings.camoufoxUsingPath': 'Verwendet {path}',
+  'settings.camoufoxUsingVersion': 'Verwendet heruntergeladene Version {version}',
+  'settings.camoufoxLocalEmpty': 'Kein Camoufox auf diesem Computer gefunden',
+  'settings.camoufoxLoadFailed': 'Laden fehlgeschlagen: {detail}',
+  'settings.camoufoxPathPlaceholder': 'Camoufox-Programmdatei oder ihr Ordner',
+  'settings.camoufoxVersionPick': 'Version wählen',
+  'settings.camoufoxVersionManual': 'Versions-Tag, z. B. 159.0-beta.44-stealth.2',
+  'settings.camoufoxTagBuiltin': 'Integriert',
+  'settings.camoufoxTagInstalled': 'Heruntergeladen',
+  'settings.camoufoxTagOtherMajor': 'Firefox {major}',
+  'quota.dailyCap': 'Tageslimit je Konto',
+  'quota.pairsFailed': 'Heutige Nutzung konnte nicht geladen werden',
+  'quota.quotasFailed': 'Tageslimits und Schätzungen konnten nicht geladen werden',
+  'quota.capUp': 'Zuletzt {pct} über dem Üblichen',
+  'quota.capDrop': 'Zuletzt {pct} unter dem Üblichen',
+  'settings.groupNamePlaceholder': 'Gruppenname, von Clients als Modellname verwendet',
+  'settings.addGroupModel': 'Modell hinzufügen',
+  'quota.usableAccounts': '{usable} von {total} Konten können Anfragen annehmen',
+  'quota.todayUsedHelp': 'Erfolgreiche Anfragen und Eingabe-Tokens seit Beginn des Kontingenttags',
+  'quota.estRemainingHelp':
+    'Erfolgreiche Anfragen, die der Pool heute noch senden kann, geschätzt als Tageslimit je Konto minus heutige Nutzung. Die zweite Zeile zeigt, wie lange das beim Tempo der letzten Stunde reicht. Aufgeklappte Zeilen zeigen einzelne Konten.',
+  'quota.dailyCapHelp':
+    'Erfolgreiche Anfragen und Eingabe-Tokens, die ein Konto pro Tag nutzen kann, geschätzt aus früheren Tagen, an denen Konten ausgeschöpft waren. Das Etikett zeigt die letzte Änderung gegenüber dem üblichen Limit.',
+  'settings.moveEarlier': 'Nach vorne',
+  'settings.moveLater': 'Nach hinten',
+  'settings.removeModelGroup': 'Modellgruppe löschen',
 }

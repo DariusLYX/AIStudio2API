@@ -73,8 +73,16 @@ type authRuntimeRefresher struct {
 	unboundMu        sync.Mutex
 	unboundSchedules map[string]*unboundRotationState
 	hotGlobalProxy   atomic.Pointer[string]
-	camoufoxHeaded   bool
+	camoufoxHeaded   atomic.Bool
 	requests         *requestRegistry
+}
+
+// SetCamoufoxHeaded 替换认证续签经浏览器恢复时使用的有头模式设置
+func (refresher *authRuntimeRefresher) SetCamoufoxHeaded(headed bool) {
+	if refresher == nil {
+		return
+	}
+	refresher.camoufoxHeaded.Store(headed)
 }
 
 // SetGlobalProxy 替换认证续签使用的默认出口代理
@@ -194,6 +202,10 @@ func (transport *authRetryTransport) DeleteDrive(
 	return transport.transport.(aistudio.DriveTransport).DeleteDrive(ctx, accountID, token, fileID)
 }
 
+func (transport *authRetryTransport) ShareDrive(ctx context.Context, accountID string, token string, fileID string) error {
+	return transport.transport.(aistudio.DriveSharer).ShareDrive(ctx, accountID, token, fileID)
+}
+
 func (transport *authRetryTransport) DriveFileExists(ctx context.Context, accountID string, token string, fileID string) (bool, error) {
 	return transport.transport.(aistudio.DriveFileChecker).DriveFileExists(ctx, accountID, token, fileID)
 }
@@ -241,31 +253,31 @@ func importCurrentChromeState(ctx context.Context, source aistudio.AuthSource, m
 	if err != nil {
 		return aistudio.StorageState{}, err
 	}
-	accounts, err := chromeauth.Discover(root)
+	session, err := chromeauth.OpenSession(root)
 	if err != nil {
 		return aistudio.StorageState{}, err
 	}
-	var selected string
-	for _, account := range accounts {
+	var selected chromeauth.Account
+	for _, account := range session.Accounts() {
 		if !account.Importable || !strings.EqualFold(account.Email, source.Email) || account.GaiaID != material.GaiaID {
 			continue
 		}
-		selected = account.ID
+		selected = account
 		if account.Profile == source.Profile {
 			break
 		}
 	}
-	if selected == "" {
+	if selected.ID == "" {
 		return aistudio.StorageState{}, fmt.Errorf("Chrome 中没有可更新的原账户 %s", source.Email)
 	}
-	results, err := chromeauth.Import(ctx, chromeauth.ImportOptions{ChromeRoot: root, Proxy: proxy, AccountIDs: []string{selected}})
+	result, err := session.ImportAccount(ctx, proxy, selected)
 	if err != nil {
 		return aistudio.StorageState{}, err
 	}
-	if len(results) != 1 || !strings.EqualFold(results[0].Email, source.Email) {
+	if !strings.EqualFold(result.Email, source.Email) {
 		return aistudio.StorageState{}, fmt.Errorf("Chrome 更新账户与原账户不匹配")
 	}
-	return results[0].State, nil
+	return result.State, nil
 }
 
 // markAuthenticationRequired 在 cause 为明确认证失败且 ctx 未取消时确认账户需重新登录并推送账户状态
@@ -509,6 +521,16 @@ func (transport *authRetryProtectedTransport) DoProtectedTitle(
 	})
 }
 
+func (transport *authRetryProtectedTransport) DoProtectedTerms(
+	ctx context.Context,
+	binding string,
+	rpc aistudio.RPCRequest,
+) (*aistudio.RPCResponse, error) {
+	return transport.refresher.do(ctx, rpc.Method, func() (*aistudio.RPCResponse, error) {
+		return transport.transport.(aistudio.TermsProtectedTransport).DoProtectedTerms(ctx, binding, rpc)
+	})
+}
+
 func (transport *authRetryProtectedTransport) DoProtectedApplet(
 	ctx context.Context,
 	request aistudio.AppletProtectedRequest,
@@ -587,7 +609,7 @@ func (refresher *authRuntimeRefresher) Refresh(ctx context.Context, generation u
 				Locale:           account.Config.Locale,
 				Timezone:         account.Config.Timezone,
 				Proxy:            proxy,
-				Headless:         !refresher.camoufoxHeaded,
+				Headless:         !refresher.camoufoxHeaded.Load(),
 				AuthUser:         account.Config.AuthUser,
 			}
 			boot, bootErr := refresher.bootstrapLSID(ctx, *state, bootOptions)

@@ -46,7 +46,14 @@ const rollupColumns = `
  total_tokens INTEGER NOT NULL, long_input_tokens INTEGER NOT NULL, long_cached_tokens INTEGER NOT NULL, long_output_tokens INTEGER NOT NULL,
  duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL,
  queue_ms INTEGER NOT NULL, duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
- PRIMARY KEY (start, model, account, channel, protocol, api_key, state, status)`
+ searches INTEGER NOT NULL,
+ breakdown INTEGER NOT NULL,
+ input_audio_tokens INTEGER NOT NULL, input_media_tokens INTEGER NOT NULL,
+ cached_audio_tokens INTEGER NOT NULL, cached_media_tokens INTEGER NOT NULL,
+ output_image_tokens INTEGER NOT NULL, output_video_tokens INTEGER NOT NULL, output_audio_tokens INTEGER NOT NULL,
+ output_image_count INTEGER NOT NULL, output_song_count INTEGER NOT NULL,
+ audio_seconds INTEGER NOT NULL, audio_video_seconds INTEGER NOT NULL,
+ PRIMARY KEY (start, model, account, channel, protocol, api_key, state, status, breakdown)`
 
 // attemptRollupColumns 是上游调用小时与本地日汇总表的列，start 是分段起点
 const attemptRollupColumns = `
@@ -73,11 +80,17 @@ CREATE TABLE IF NOT EXISTS requests (
  api_key TEXT NOT NULL DEFAULT '', upstream_calls TEXT NOT NULL DEFAULT '',
  last_output_ms INTEGER NOT NULL DEFAULT 0, first_output_tokens INTEGER NOT NULL DEFAULT 0,
  output_chunks INTEGER NOT NULL DEFAULT 0, reasoning_chunks INTEGER NOT NULL DEFAULT 0, max_chunk_gap_ms INTEGER NOT NULL DEFAULT 0,
- non_stream INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
-CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
-CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
-CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time);
+ non_stream INTEGER NOT NULL DEFAULT 0, search INTEGER NOT NULL DEFAULT 0, model_group TEXT NOT NULL DEFAULT '',
+ breakdown INTEGER NOT NULL DEFAULT 0,
+ input_audio_tokens INTEGER NOT NULL DEFAULT 0, input_media_tokens INTEGER NOT NULL DEFAULT 0,
+ cached_audio_tokens INTEGER NOT NULL DEFAULT 0, cached_media_tokens INTEGER NOT NULL DEFAULT 0,
+ output_image_tokens INTEGER NOT NULL DEFAULT 0, output_video_tokens INTEGER NOT NULL DEFAULT 0, output_audio_tokens INTEGER NOT NULL DEFAULT 0,
+ output_image_count INTEGER NOT NULL DEFAULT 0, output_song_count INTEGER NOT NULL DEFAULT 0,
+ audio_seconds INTEGER NOT NULL DEFAULT 0, audio_video_seconds INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS requests_time ON requests(time, id);
+CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time, id);
+CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time, id);
+CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time, id);
 CREATE TABLE IF NOT EXISTS hours (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS days (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS attempt_hours (` + attemptRollupColumns + `) WITHOUT ROWID;
@@ -93,6 +106,7 @@ type Row struct {
 	Protocol               string
 	Path                   string
 	Model                  string
+	ModelGroup             string
 	Account                string
 	Channel                string
 	APIKey                 string
@@ -120,6 +134,20 @@ type Row struct {
 	Error                  string
 	Attempts               []api.RequestAttempt
 	UpstreamCalls          []api.UpstreamCall
+	// Searched 表示上游响应带有 Google 搜索依据
+	Searched          bool
+	HasBreakdown      bool
+	InputAudioTokens  int64
+	InputMediaTokens  int64
+	CachedAudioTokens int64
+	CachedMediaTokens int64
+	OutputImageTokens int64
+	OutputVideoTokens int64
+	OutputAudioTokens int64
+	OutputImageCount  int64
+	OutputSongCount   int64
+	AudioSeconds      int64
+	AudioVideoSeconds int64
 }
 
 type write struct {
@@ -134,14 +162,17 @@ type Logger func(level, message string, attrs ...any)
 //
 // mu 保护 closed 与 writes 的关闭时序：入队持读锁发送，Close 持写锁置 closed 并关闭 writes
 type Store struct {
-	db      *sql.DB
-	writes  chan write
-	done    chan struct{}
-	log     Logger
-	capture atomic.Bool
-	dropped atomic.Int64
-	mu      sync.RWMutex
-	closed  bool
+	db                *sql.DB
+	writes            chan write
+	done              chan struct{}
+	log               Logger
+	capture           atomic.Bool
+	dropped           atomic.Int64
+	mu                sync.RWMutex
+	closed            bool
+	quotaCacheMu      sync.Mutex
+	quotaCacheKey     quotaArchiveKey
+	quotaCacheBuckets map[quotaModelKey]*quotaDayBucket
 }
 
 // Open 打开或创建账本数据库，必要时重建过期或跨时区错位的汇总表，再启动后台写入协程
@@ -317,20 +348,22 @@ func (store *Store) commit(batch []write) {
 }
 
 type rollupKey struct {
-	start    int64
-	model    string
-	account  string
-	channel  string
-	protocol string
-	apiKey   string
-	state    string
-	status   int
+	start     int64
+	model     string
+	account   string
+	channel   string
+	protocol  string
+	apiKey    string
+	state     string
+	status    int
+	breakdown int
 }
 
 func keyOf(start int64, value *entry) rollupKey {
 	return rollupKey{
 		start: start, model: value.model, account: value.account, channel: value.channel,
 		protocol: value.protocol, apiKey: value.apiKey, state: value.state, status: value.status,
+		breakdown: value.breakdown,
 	}
 }
 
@@ -345,8 +378,56 @@ func collect(target map[rollupKey]*entry, key rollupKey, value *entry) {
 	target[key] = copied
 }
 
+type preparedWrite struct {
+	row           *Row
+	attemptsJSON  string
+	upstreamCalls string
+	body          *api.RequestBody
+	reqCompressed []byte
+	resCompressed []byte
+}
+
 // write 在单事务内写入记录、汇总与正文；重复 ID 被忽略且不重复累加汇总
+// 序列化与正文压缩在开启写事务之前完成，缩短写锁持有时间
 func (store *Store) write(batch []write) (err error) {
+	prepared := make([]preparedWrite, len(batch))
+	for index, item := range batch {
+		entry := preparedWrite{row: item.row, body: item.body}
+		if row := item.row; row != nil {
+			if len(row.Attempts) == 0 {
+				entry.attemptsJSON = "[]"
+			} else {
+				encoded, marshalErr := json.Marshal(row.Attempts)
+				if marshalErr != nil {
+					return marshalErr
+				}
+				entry.attemptsJSON = string(encoded)
+			}
+			if row.UpstreamCalls != nil {
+				if len(row.UpstreamCalls) == 0 {
+					entry.upstreamCalls = "[]"
+				} else {
+					encodedCalls, marshalErr := json.Marshal(row.UpstreamCalls)
+					if marshalErr != nil {
+						return marshalErr
+					}
+					entry.upstreamCalls = string(encodedCalls)
+				}
+			}
+		}
+		if body := item.body; body != nil {
+			reqCompressed, compErr := compress(body.Request)
+			if compErr != nil {
+				return compErr
+			}
+			resCompressed, compErr := compress(body.Response)
+			if compErr != nil {
+				return compErr
+			}
+			entry.reqCompressed, entry.resCompressed = reqCompressed, resCompressed
+		}
+		prepared[index] = entry
+	}
 	tx, err := store.db.Begin()
 	if err != nil {
 		return err
@@ -359,24 +440,8 @@ func (store *Store) write(batch []write) (err error) {
 	hours, days := map[rollupKey]*entry{}, map[rollupKey]*entry{}
 	attemptHours, attemptDays := map[rollupKey]*attemptRollup{}, map[rollupKey]*attemptRollup{}
 	bodies := false
-	for _, item := range batch {
+	for _, item := range prepared {
 		if row := item.row; row != nil {
-			attempts := row.Attempts
-			if attempts == nil {
-				attempts = []api.RequestAttempt{}
-			}
-			encoded, err := json.Marshal(attempts)
-			if err != nil {
-				return err
-			}
-			upstreamCalls := ""
-			if row.UpstreamCalls != nil {
-				encodedCalls, err := json.Marshal(row.UpstreamCalls)
-				if err != nil {
-					return err
-				}
-				upstreamCalls = string(encodedCalls)
-			}
 			replyTool := 0
 			if row.ReplyTool {
 				replyTool = 1
@@ -385,13 +450,31 @@ func (store *Store) write(batch []write) (err error) {
 			if row.NonStream {
 				nonStream = 1
 			}
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			searched := 0
+			if row.Searched {
+				searched = 1
+			}
+			breakdown := 0
+			if row.HasBreakdown {
+				breakdown = 1
+			}
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id, time, protocol, path, model, account, channel, status, state,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls, error, attempts,
+ cached_tokens, proof_ms, proof_lock_ms, proof_interaction_ms, proof_refresh_ms, proof_compute_ms, reply_tool, reply_tool_calls,
+ reply_tool_continuations, api_key, upstream_calls, last_output_ms, first_output_tokens, output_chunks, reasoning_chunks,
+ max_chunk_gap_ms, non_stream, search, model_group,
+ breakdown, input_audio_tokens, input_media_tokens, cached_audio_tokens, cached_media_tokens,
+ output_image_tokens, output_video_tokens, output_audio_tokens, output_image_count, output_song_count,
+ audio_seconds, audio_video_seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
-				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
+				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, item.attemptsJSON,
 				row.CachedTokens, row.Proof.Total.Milliseconds(), row.Proof.Lock.Milliseconds(), row.Proof.Interaction.Milliseconds(),
-				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), replyTool, row.ReplyToolCalls, row.ReplyToolContinuations, row.APIKey, upstreamCalls,
-				row.LastOutput.Milliseconds(), row.FirstOutputTokens, row.OutputChunks, row.ReasoningChunks, row.MaxChunkGap.Milliseconds(), nonStream)
+				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), replyTool, row.ReplyToolCalls, row.ReplyToolContinuations, row.APIKey, item.upstreamCalls,
+				row.LastOutput.Milliseconds(), row.FirstOutputTokens, row.OutputChunks, row.ReasoningChunks, row.MaxChunkGap.Milliseconds(), nonStream, searched, row.ModelGroup,
+				breakdown, row.InputAudioTokens, row.InputMediaTokens, row.CachedAudioTokens, row.CachedMediaTokens,
+				row.OutputImageTokens, row.OutputVideoTokens, row.OutputAudioTokens, row.OutputImageCount, row.OutputSongCount,
+				row.AudioSeconds, row.AudioVideoSeconds)
 			if err != nil {
 				return err
 			}
@@ -418,16 +501,8 @@ func (store *Store) write(batch []write) (err error) {
 		}
 		if body := item.body; body != nil {
 			bodies = true
-			request, err := compress(body.Request)
-			if err != nil {
-				return err
-			}
-			response, err := compress(body.Response)
-			if err != nil {
-				return err
-			}
 			if _, err := tx.Exec(`INSERT OR REPLACE INTO request_bodies (id,time,request,request_size,response,response_size) VALUES (?,?,?,?,?,?)`,
-				body.ID, body.Time.UnixMilli(), request, body.RequestSize, response, body.ResponseSize); err != nil {
+				body.ID, body.Time.UnixMilli(), item.reqCompressed, body.RequestSize, item.resCompressed, body.ResponseSize); err != nil {
 				return err
 			}
 		}
@@ -465,13 +540,19 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	var durations, firstEvents []byte
 	err := tx.QueryRow(`SELECT requests, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens,
  long_input_tokens, long_cached_tokens, long_output_tokens, duration_ms,
- first_event_ms, first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
- WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND api_key=? AND state=? AND status=?`,
-		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status).Scan(
+ first_event_ms, first_events, queue_ms, duration_hist, first_event_hist, last_time, searches,
+ input_audio_tokens, input_media_tokens, cached_audio_tokens, cached_media_tokens,
+ output_image_tokens, output_video_tokens, output_audio_tokens, output_image_count, output_song_count,
+ audio_seconds, audio_video_seconds FROM `+table+`
+ WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND api_key=? AND state=? AND status=? AND breakdown=?`,
+		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status, key.breakdown).Scan(
 		&existing.requests, &existing.inputTokens, &existing.cachedTokens, &existing.reasoningTokens, &existing.replyTokens,
 		&existing.totalTokens, &existing.longInputTokens, &existing.longCachedTokens, &existing.longOutputTokens,
 		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations,
-		&firstEvents, &existing.lastTime)
+		&firstEvents, &existing.lastTime, &existing.searches,
+		&existing.inputAudioTokens, &existing.inputMediaTokens, &existing.cachedAudioTokens, &existing.cachedMediaTokens,
+		&existing.outputImageTokens, &existing.outputVideoTokens, &existing.outputAudioTokens, &existing.outputImageCount, &existing.outputSongCount,
+		&existing.audioSeconds, &existing.audioVideoSeconds)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -485,11 +566,14 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status, value.requests,
 		value.inputTokens, value.cachedTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
 		value.longInputTokens, value.longCachedTokens, value.longOutputTokens, value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
-		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
+		value.duration.encode(), value.firstEvent.encode(), value.lastTime, value.searches, key.breakdown,
+		value.inputAudioTokens, value.inputMediaTokens, value.cachedAudioTokens, value.cachedMediaTokens,
+		value.outputImageTokens, value.outputVideoTokens, value.outputAudioTokens, value.outputImageCount, value.outputSongCount,
+		value.audioSeconds, value.audioVideoSeconds)
 	return err
 }
 
@@ -565,11 +649,12 @@ func collectAttempts(
 		if call.Account == "" {
 			continue
 		}
-		if call.Account == account && call.Channel == channel {
+		callModel := upstreamCallModel(call, model)
+		if call.Account == account && call.Channel == channel && callModel == model {
 			hasFinalAccount = true
 		}
 		base := rollupKey{
-			model: model, account: call.Account, channel: call.Channel,
+			model: callModel, account: call.Account, channel: call.Channel,
 			protocol: protocol, apiKey: apiKey, state: state, status: status,
 		}
 		base.start = hourStart
@@ -620,9 +705,16 @@ func (store *Store) prune() {
 }
 
 // daysMisaligned 判断本地日汇总中有起点不是当前服务器时区零点的分段
+// 按主键首列 start 跳跃读取不同的本地日起点，避免全表扫描日汇总表
 func (store *Store) daysMisaligned() (misaligned bool, err error) {
 	for _, table := range []string{"days", "attempt_days"} {
-		rows, err := store.db.Query(`SELECT start FROM ` + table + ` GROUP BY start`)
+		rows, err := store.db.Query(`WITH RECURSIVE distinct_starts(start) AS (
+ SELECT MIN(start) FROM ` + table + `
+ UNION ALL
+ SELECT (SELECT MIN(start) FROM ` + table + ` WHERE start > distinct_starts.start)
+ FROM distinct_starts WHERE distinct_starts.start IS NOT NULL
+)
+SELECT start FROM distinct_starts WHERE start IS NOT NULL`)
 		if err != nil {
 			return false, err
 		}
@@ -633,13 +725,17 @@ func (store *Store) daysMisaligned() (misaligned bool, err error) {
 			}
 			if day, _ := localDay(start); day != start {
 				misaligned = true
+				break
 			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return false, err
 		}
+		if misaligned {
+			return true, nil
+		}
 	}
-	return misaligned, nil
+	return false, nil
 }
 
 func (store *Store) emptyRollups() ([]string, error) {

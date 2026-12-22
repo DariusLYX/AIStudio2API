@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,7 +26,7 @@ type AdminService interface {
 	CheckChromeImportTiers(context.Context, ChromeTierCheckInput, func(ChromeProfileTier)) error
 	CookieBrowsers(ctx context.Context, proxy string) ([]CookieBrowser, error)
 	DiscoverCookieAccounts(context.Context, CookieImportInput) ([]CookieBrowser, error)
-	ImportChromeAccounts(context.Context, ChromeImportInput) ([]AdminAccount, error)
+	ImportChromeAccountBatch(context.Context, ChromeImportInput, func(int, func(*AccountTaskItem)))
 	ImportAccountState(context.Context, AccountStateInput) (AdminAccount, error)
 	RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (AdminAccount, error)
 	UpdateAccount(context.Context, string, AccountInput) (AdminAccount, error)
@@ -38,6 +39,8 @@ type AdminService interface {
 	StopService(context.Context) (AdminStatus, error)
 	RestartService(context.Context) (AdminStatus, error)
 	DownloadCamoufox(context.Context) (AdminStatus, error)
+	CamoufoxVersions(context.Context) (camoufoxnative.ReleaseCatalog, error)
+	CamoufoxLocal(context.Context) (camoufoxnative.LocalCatalog, error)
 	ClearLogs(context.Context) error
 	RuntimeConfig(context.Context) (RuntimeConfig, error)
 	UpdateRuntimeConfig(context.Context, RuntimeConfig) (RuntimeConfig, error)
@@ -184,6 +187,8 @@ type AccessLog struct {
 	Method                 string
 	Path                   string
 	Model                  string
+	// ModelGroup 是请求经由的模型组名，直接调用单模型或映射别名时为空
+	ModelGroup             string
 	Account                string
 	Channel                string
 	FinishReason           string
@@ -195,6 +200,12 @@ type AccessLog struct {
 	Authorized             bool
 	// APIKey 是请求所用 API key 的标识，没有配置 key 时为空
 	APIKey string
+	// Searched 表示上游响应带有 Google 搜索依据
+	Searched          bool
+	OutputImages      int
+	OutputSongs       int
+	AudioSeconds      int64
+	AudioVideoSeconds int64
 }
 
 type AdminAccountCounts struct {
@@ -361,6 +372,9 @@ type RuntimeConfig struct {
 	NonstreamKeepalive        bool                 `json:"nonstream_keepalive"`
 	FakeStream                bool                 `json:"fake_stream"`
 	YouTubeLinks              bool                 `json:"youtube_links"`
+	FileSharing               bool                 `json:"file_sharing"`
+	FileSharingUploads        bool                 `json:"file_sharing_uploads"`
+	FileSharingVideos         bool                 `json:"file_sharing_videos"`
 	StripThoughtSignatures    bool                 `json:"strip_thought_signatures"`
 	SearchModelAliases        bool                 `json:"search_model_aliases"`
 	DiscoverHiddenModels      bool                 `json:"discover_hidden_models"`
@@ -370,6 +384,7 @@ type RuntimeConfig struct {
 	FirstEventTimeout         string               `json:"first_event_timeout"`
 	ContinuationRewrite       bool                 `json:"continuation_rewrite"`
 	ContinuationPrompt        string               `json:"continuation_prompt"`
+	OutputContinuationStep    int                  `json:"output_continuation_step"`
 	ReplyTool                 bool                 `json:"reply_tool"`
 	UserMessageRewrite        string               `json:"user_message_rewrite"`
 	ThinkingGuard             bool                 `json:"thinking_guard"`
@@ -400,15 +415,24 @@ type RuntimeConfig struct {
 	MaxAccountSwitches        int                  `json:"max_account_switches"`
 	AccountSwitchInterval     string               `json:"account_switch_interval"`
 	MaxQuotaSwitches          string               `json:"max_quota_switches"`
+	MaxHighDemandSwitches     string               `json:"max_high_demand_switches"`
 	UpstreamChannels          []string             `json:"upstream_channels"`
 	ModelMapping              string               `json:"model_mapping"`
+	ModelGroups               string               `json:"model_groups"`
 	ModelChannels             string               `json:"model_channels"`
 	ModelAccounts             string               `json:"model_accounts"`
 	APIKeyAccounts            string               `json:"api_key_accounts"`
 	WAABackend                string               `json:"waa_backend"`
-	CamoufoxHeaded            bool                 `json:"camoufox_headed"`
-	CamoufoxBrowserMode       string               `json:"camoufox_browser_mode"`
-	CamoufoxDisplayAvailable  bool                 `json:"camoufox_display_available"`
+	CamoufoxHeaded              bool                 `json:"camoufox_headed"`
+	CamoufoxBrowserMode         string               `json:"camoufox_browser_mode"`
+	CamoufoxPath                string               `json:"camoufox_path"`
+	CamoufoxVersion             string               `json:"camoufox_version"`
+	CamoufoxBuiltinVersion      string               `json:"camoufox_builtin_version"`
+	CamoufoxFirefoxMajor        int                  `json:"camoufox_firefox_major"`
+	CamoufoxActiveVersion       string               `json:"camoufox_active_version"`
+	CamoufoxVersionWarning      string               `json:"camoufox_version_warning"`
+	CamoufoxUnavailableFeatures []string             `json:"camoufox_unavailable_features,omitempty"`
+	CamoufoxDisplayAvailable    bool                 `json:"camoufox_display_available"`
 	MediaOutput               string               `json:"media_output"`
 	MediaBaseURL              string               `json:"media_base_url"`
 	BuildChatModels           bool                 `json:"build_chat_models"`
@@ -445,6 +469,8 @@ type AdminRequest struct {
 	LastDataAt time.Time `json:"last_data_at,omitzero"`
 }
 
+// AdminEvent 是管理事件流中的一个事件
+// Data 为 json.RawMessage 时是已编码的事件数据，管理事件流原样写出
 type AdminEvent struct {
 	Type string `json:"type"`
 	Data any    `json:"data"`
@@ -478,6 +504,8 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/control/stop", s.handleStopService)
 	mux.HandleFunc("POST /api/control/restart", s.handleRestartService)
 	mux.HandleFunc("POST /api/camoufox/download", s.handleDownloadCamoufox)
+	mux.HandleFunc("GET /api/camoufox/versions", s.handleCamoufoxVersions)
+	mux.HandleFunc("GET /api/camoufox/local", s.handleCamoufoxLocal)
 	mux.HandleFunc("DELETE /api/logs", s.handleClearLogs)
 	mux.HandleFunc("GET /api/config", s.handleRuntimeConfig)
 	mux.HandleFunc("PUT /api/config", s.handleUpdateRuntimeConfig)
@@ -664,6 +692,24 @@ func (s *server) handleDownloadCamoufox(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, status)
 }
 
+func (s *server) handleCamoufoxVersions(w http.ResponseWriter, r *http.Request) {
+	catalog, err := s.config.Admin.CamoufoxVersions(r.Context())
+	if err != nil {
+		writeAdminError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, catalog)
+}
+
+func (s *server) handleCamoufoxLocal(w http.ResponseWriter, r *http.Request) {
+	catalog, err := s.config.Admin.CamoufoxLocal(r.Context())
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, catalog)
+}
+
 func (s *server) handleStopService(w http.ResponseWriter, r *http.Request) {
 	status, err := s.config.Admin.StopService(r.Context())
 	if err != nil {
@@ -756,6 +802,28 @@ func (s *server) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// adminEventBatchLimit 是单次管理事件流写入合并的最大事件数
+const adminEventBatchLimit = 64
+
+func appendAdminEventSSE(buf *bytes.Buffer, event AdminEvent) error {
+	buf.WriteString("data: ")
+	if encoded, ok := event.Data.(json.RawMessage); ok {
+		buf.WriteString(`{"type":`)
+		buf.Write(appendJSONString(nil, event.Type))
+		buf.WriteString(`,"data":`)
+		buf.Write(encoded)
+		buf.WriteString("}\n\n")
+		return nil
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	buf.Write(data)
+	buf.WriteString("\n\n")
+	return nil
+}
+
 func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 	events, err := s.config.Admin.Events(r.Context())
 	if err != nil {
@@ -766,6 +834,19 @@ func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tasks := s.accountTasks.subscribe(r.Context())
+	var buf bytes.Buffer
+	buf.Grow(4096)
+	flushBuf := func() error {
+		if buf.Len() == 0 {
+			return nil
+		}
+		_, writeErr := w.Write(buf.Bytes())
+		buf.Reset()
+		if writeErr != nil {
+			return writeErr
+		}
+		return flushResponse(w)
+	}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -774,11 +855,36 @@ func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if err := writeSSE(w, "", event); err != nil {
+			if err := appendAdminEventSSE(&buf, event); err != nil {
+				return
+			}
+			closed := false
+			for count := 1; count < adminEventBatchLimit; count++ {
+				select {
+				case next, nextOK := <-events:
+					if !nextOK {
+						closed = true
+						count = adminEventBatchLimit
+						break
+					}
+					if err := appendAdminEventSSE(&buf, next); err != nil {
+						return
+					}
+				default:
+					count = adminEventBatchLimit
+				}
+			}
+			if err := flushBuf(); err != nil {
+				return
+			}
+			if closed {
 				return
 			}
 		case list := <-tasks:
-			if err := writeSSE(w, "", AdminEvent{Type: "account_tasks", Data: map[string][]AccountTask{"tasks": list}}); err != nil {
+			if err := appendAdminEventSSE(&buf, AdminEvent{Type: "account_tasks", Data: map[string][]AccountTask{"tasks": list}}); err != nil {
+				return
+			}
+			if err := flushBuf(); err != nil {
 				return
 			}
 		}

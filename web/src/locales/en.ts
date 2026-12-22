@@ -218,6 +218,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectAll': 'Select all',
   'accounts.deselectAll': 'Deselect all',
   'accounts.reason': 'Reason',
+  'accounts.verifyCheckFailed': 'Check failed',
+  'accounts.verifyCheckNext':
+    'After you finish verifying, close the window and the account is checked again. You can also cancel the task, verify on the AI Studio website, and then refresh this account on the Accounts page',
   'accounts.refresh': 'Refresh now',
   'accounts.refreshAll': 'Refresh all',
   'accounts.refreshed': '{name} refreshed: {tier}, {models} models',
@@ -607,11 +610,9 @@ export const messages: Record<TranslationKey, string> = {
     'This device has no graphical display (such as Linux without a desktop, or Docker); browsers still run headless when this is on',
   'settings.camoufoxBrowserMode': 'Browser instances',
   'settings.camoufoxBrowserModeHelp':
-    '"One per account" (default) opens a separate browser for each account. "Share one browser" runs accounts isolated from each other in one browser, starting faster and using less memory with 3 or more accounts, but responses are slower than "One per account" when multiple requests run at the same time. With 1 or 2 accounts, "One per account" is lighter',
+    '"One per account" (default) opens a separate browser for each account. "Share one browser" runs accounts isolated from each other in one browser (each account still gets its own visible window when visible browser window is on), starting faster and using less memory with 3 or more accounts. With 1 or 2 accounts, "One per account" is lighter',
   'settings.camoufoxBrowserModeIsolated': 'One per account',
   'settings.camoufoxBrowserModeShared': 'Share one browser',
-  'settings.camoufoxBrowserModeHeadedNote':
-    'In headed mode, each account uses its own browser; this setting does not apply',
   'settings.helpFor': 'About {label}',
   'settings.section.runtime': 'Runtime & channels',
   'settings.section.models': 'Models & protocols',
@@ -635,6 +636,15 @@ export const messages: Record<TranslationKey, string> = {
   'settings.maxQuotaSwitchesOff': 'Unlimited',
   'settings.maxQuotaSwitchesCount': 'Number of switches',
   'settings.maxQuotaSwitchesUnit': 'switches',
+  'settings.fileSharing': 'Share links',
+  'settings.fileSharingHelp':
+    'When on, uploaded files and generated videos are set to "Anyone with the link can view", and the result includes a Google Drive link that previews or plays without signing in. A single request can set share=true or share=false; when off, nothing is shared and requests with share=true fail',
+  'settings.fileSharingUploads': 'Uploaded files',
+  'settings.fileSharingVideos': 'Generated videos',
+  'settings.maxHighDemandSwitches': 'High-demand switch limit',
+  'settings.maxHighDemandSwitchesHelp':
+    'How many times one request may switch accounts after Google returns 503 (the model is experiencing high demand). When it matches the account switch limit, both kinds of failure share one count; 0 returns the 503 to the client without switching',
+  'settings.maxHighDemandSwitchesShared': 'Same as account switch limit',
   'settings.accountSwitchInterval': 'Minimum switch interval',
   'settings.accountSwitchIntervalHelp':
     'When a request switches accounts, the next account waits at least this long before contacting Google, so a request does not burn through every account within seconds',
@@ -795,6 +805,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.branchOf': 'Branch of {title}',
   'pg.camera': 'Camera',
   'pg.cameraDenied': 'Camera access was denied',
+  'pg.attachmentMissing': 'This attachment is no longer available. Please upload it again.',
   'pg.capture': 'Capture',
   'pg.categoryAgents': 'Agents',
   'pg.categoryAll': 'All',
@@ -2238,7 +2249,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountSearch': 'Search accounts',
   'settings.accountNone': 'No matching accounts',
   'settings.keyAccountsClear': 'Use all accounts',
-  'settings.hedgeModelsNone': 'No models selected',
+  'settings.hedgeModelsNone': 'Models with automatic continuation',
   'settings.hedgeModelsSome': 'Selected models',
   'settings.modelSearch': 'Search models',
   'settings.modelNone': 'No matching models',
@@ -2295,6 +2306,11 @@ export const messages: Record<TranslationKey, string> = {
     'Write a newline every 10 seconds while waiting so reverse proxies keep the connection open',
   'settings.fakeStreamHelp':
     'Streaming requests get the full result before streaming it, with heartbeats while waiting and retries on another account on failure',
+  'settings.outputContinuationStep': 'Long output per-round limit',
+  'settings.outputContinuationStepHelp':
+    'Maximum output tokens per round; longer output continues automatically in the next round. AI Studio uses 32768',
+  'settings.outputContinuationStepOfficial': '32768 (same as AI Studio)',
+  'settings.outputContinuationStepPresets': 'Choose a preset',
   'settings.youtubeLinksHelp': 'Send YouTube links in user message text to the model as video',
   'settings.initTimeoutHelp': 'Maximum WAA initialization time per account.',
   'settings.requestTimeoutHelp':
@@ -2413,6 +2429,13 @@ export const messages: Record<TranslationKey, string> = {
   'usage.successRateHelp':
     'Succeeded ÷ (requests − client cancellations). Tool calls, output limits and upstream stops count as succeeded',
   'usage.tokens': 'Tokens',
+  'usage.upstreamCalls': 'Upstream calls',
+  'usage.upstreamCallsHelp':
+    'Generation calls sent to AI Studio, including each retry on another account after a failure and each backup request, counted under the account each call used',
+  'usage.upstreamRate': 'Upstream success',
+  'usage.upstreamRateHelp': 'Share of upstream calls that succeeded, not counting cancelled calls',
+  'usage.searches': 'Searches',
+  'usage.searchesHelp': 'Requests that ran Google Search (the reply includes search sources)',
   'usage.throughput': 'Current throughput',
   'usage.throughputHelp':
     'Average requests and tokens completed per minute over the last {minutes} minutes',
@@ -2496,7 +2519,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.help':
     "This view shows the service's own records: today's requests count from midnight Pacific Time (the quota day); cooldowns and exhaustion come from limit errors returned upstream, and accounts rejoin selection automatically at the reset time; daily limits reset at midnight Pacific Time, and plan limits reset at the time stated upstream. When every account is limited, requests still go to the limited accounts in turn, and shorter requests may complete.",
   'quota.quotaDay': 'Quota day from {start}; daily limits reset {reset} ({relative})',
-  'quota.accounts': '{total} accounts, {usable} can take requests',
   'quota.legend': 'Legend',
   'quota.view': 'View',
   'quota.byModel': 'By model',
@@ -2512,8 +2534,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.statusUnavailable': 'Unavailable',
   'quota.barHelp':
     'Available {available} · Cooling down {cooling} · Exhausted {exhausted} · Unavailable {unavailable}',
-  'quota.recoversAt': 'Resets {time}',
-  'quota.accountToday': '{count} requests today',
   'quota.othersAvailable': '{count} other accounts available',
   'quota.othersUnavailable': '{count} accounts unavailable ({states})',
   'quota.othersModels': '{count} other models available',
@@ -2522,7 +2542,7 @@ export const messages: Record<TranslationKey, string> = {
   'quota.idle': 'No requests yet today, and no accounts are cooling down or exhausted',
   'quota.noAccounts':
     'No accounts yet. After you add accounts, this shows how many accounts each model still has available today',
-  'quota.pairsFailed': "Could not load today's usage: {detail}",
+  'quota.runwayApprox': '~{duration}',
   'quota.showQuotaDay': 'Set this page’s time range to the quota day',
   'app.panelCrashed': 'This page hit an error. Switch pages or reload the browser and try again',
   'app.panelLoading': 'Loading the page',
@@ -2824,4 +2844,55 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.live': 'Open a Live WebSocket session',
   'access.ep.liveStandard': 'Open the standard Gemini API Live WebSocket used by the official SDKs',
   'access.ep.robotics': 'Open a Gemini Robotics WebSocket stream',
+  'settings.modelGroups': 'Model groups',
+  'settings.addModelGroup': 'Add model group',
+  'quota.todayUsed': 'Today',
+  'quota.estRemaining': 'Est. left',
+  'channel.search': 'Search',
+  'quota.reqCount': '{count} req',
+  'settings.camoufoxMismatch':
+    'Differs from the built-in version (Firefox {major}); not recommended',
+  'settings.camoufoxUnavailableCount': '{count} features unavailable',
+  'settings.camoufoxImpactShared': 'Shared browser mode is unavailable',
+  'settings.camoufoxImpactIdle': 'The idle CPU saving does not apply',
+  'settings.camoufoxImpactAntidetect': '{count} anti-detection fixes are missing',
+  'settings.camoufoxNotRecommended': 'Not recommended',
+  'settings.camoufoxSharedUnavailable':
+    'The selected Camoufox version does not support a shared browser. Switch back to the built-in version or use one browser per account',
+  'settings.modelGroupsHelp':
+    'Clients can call the group name directly as a model, e.g. group daily-pool with members gemini-3.8-flash and gemini-4-hydrogen is requested as model=daily-pool. Members are used in order: the next one is used only when the previous one is exhausted on the current account, and the account changes only when all are exhausted. Responses report the model actually used. Applies to new requests after saving',
+  'settings.camoufoxSource': 'Camoufox version',
+  'settings.camoufoxSourceHelp':
+    'The built-in version matches the official site and is tested with this release. You can switch to a copy already on this computer, a path you choose, or another downloaded version; versions other than the built-in one are not recommended. Choose “Built-in” to switch back. Takes effect after stopping and starting the generation service',
+  'settings.camoufoxSourceBuiltin': 'Built-in',
+  'settings.camoufoxSourceLocal': 'Local',
+  'settings.camoufoxSourcePath': 'Path',
+  'settings.camoufoxSourceDownload': 'Download',
+  'settings.camoufoxUsingBuiltin': 'Using built-in {version}',
+  'settings.camoufoxUsingPath': 'Using {path}',
+  'settings.camoufoxUsingVersion': 'Using downloaded {version}',
+  'settings.camoufoxLocalEmpty': 'No Camoufox found on this computer',
+  'settings.camoufoxLoadFailed': 'Couldn’t load: {detail}',
+  'settings.camoufoxPathPlaceholder': 'Camoufox executable or its folder',
+  'settings.camoufoxVersionPick': 'Choose a version',
+  'settings.camoufoxVersionManual': 'Version tag, e.g. 159.0-beta.44-stealth.2',
+  'settings.camoufoxTagBuiltin': 'Built-in',
+  'settings.camoufoxTagInstalled': 'Downloaded',
+  'settings.camoufoxTagOtherMajor': 'Firefox {major}',
+  'quota.dailyCap': 'Daily cap per account',
+  'quota.pairsFailed': 'Couldn’t load today’s usage',
+  'quota.quotasFailed': 'Couldn’t load daily caps and estimates',
+  'quota.capUp': 'Recently up {pct} from usual',
+  'quota.capDrop': 'Recently down {pct} from usual',
+  'settings.groupNamePlaceholder': 'Group name, used by clients as the model name',
+  'settings.addGroupModel': 'Add model',
+  'quota.usableAccounts': '{usable} of {total} accounts can take requests',
+  'quota.todayUsedHelp': 'Successful requests and input tokens since the quota day started',
+  'quota.estRemainingHelp':
+    'Successful requests the pool can still make today, estimated as each account’s daily cap minus today’s use. The second line is how long that lasts at the last hour’s rate. Expanded rows show single accounts.',
+  'quota.dailyCapHelp':
+    'Successful requests and input tokens one account can use per day, estimated from past days when accounts ran out. The tag shows the latest change from the usual cap.',
+  'settings.moveEarlier': 'Move earlier',
+  'settings.moveLater': 'Move later',
+  'settings.removeModelGroup': 'Delete model group',
 }

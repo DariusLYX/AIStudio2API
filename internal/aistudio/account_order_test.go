@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	appconfig "github.com/Mag1cFall/AIStudio2API/internal/config"
 )
@@ -126,4 +127,86 @@ func TestCustomAccountOrderRules(t *testing.T) {
 		!pool.AccountMatchesRequest("acc3@gmail.com", "3,4") || pool.AccountMatchesRequest("acc2@gmail.com", "3,4") {
 		t.Fatal("AccountMatchesRequest 简写与多号匹配异常")
 	}
+}
+
+// TestFillFirstModelGroupOrderRulesAndDrive 验证 MODEL_GROUPS 与 fill-first、ACCOUNT_ORDER_RULES、RequireDrive 的交集行为
+func TestFillFirstModelGroupOrderRulesAndDrive(t *testing.T) {
+	now := time.Now()
+	acc1 := &Account{
+		ID:     "acc1@gmail.com",
+		Config: AccountConfig{Label: "1", Enabled: true},
+		State:  AccountReady,
+		Models: []Model{{ID: "m-primary", Methods: []string{"generateContent"}}, {ID: "m-backup", Methods: []string{"generateContent"}}},
+		runtime: accountRuntimeState{
+			Drive: DriveGranted,
+		},
+	}
+	acc2 := &Account{
+		ID:     "acc2@gmail.com",
+		Config: AccountConfig{Label: "2", Enabled: true},
+		State:  AccountReady,
+		Models: []Model{{ID: "m-primary", Methods: []string{"generateContent"}}, {ID: "m-backup", Methods: []string{"generateContent"}}},
+		runtime: accountRuntimeState{
+			Drive: DriveDenied,
+		},
+	}
+	pool := NewAccountPool([]*Account{acc1, acc2}, 1)
+	pool.SetRoutingStrategy("fill-first")
+	pool.SetUpstreamChannels([]Channel{ChannelPlayground})
+	rules, err := appconfig.ParseAccountOrderRules("model=my-group:2>1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.SetAccountOrderRules(rules)
+
+	groupCtx := ContextWithModelAlias(context.Background(), "my-group")
+	groupSel := AccountSelection{
+		Models: []AccountSelection{
+			{ModelID: "m-primary"},
+			{ModelID: "m-backup"},
+		},
+		Method: "generateContent",
+	}
+
+	// 1. 命中最前顺序规则 model=my-group:2>1，非 RequireDrive 时先占用 acc2
+	lease1, waitable, err := pool.TryAcquireFor(groupCtx, groupSel)
+	if err != nil || !waitable || lease1 == nil {
+		t.Fatalf("acquire group 1: lease=%v waitable=%v err=%v", lease1, waitable, err)
+	}
+	if lease1.Account().ID != "acc2@gmail.com" || lease1.ModelID() != "m-primary" {
+		t.Fatalf("期望按组规则选 acc2/m-primary，实际 %s/%s", lease1.Account().ID, lease1.ModelID())
+	}
+
+	// 2. fill-first 且非粘性时，首顺位 acc2 槽位已满不得溢出到空闲 acc1
+	leaseBusy, waitable, err := pool.TryAcquireFor(groupCtx, groupSel)
+	if err != nil || !waitable || leaseBusy != nil {
+		t.Fatalf("首号占满时应等待而非溢出到次号: lease=%v waitable=%v err=%v", leaseBusy, waitable, err)
+	}
+	_ = lease1.Release()
+
+	// 3. acc2 仅 m-primary 冷却时，仍在 acc2 上顺切至 m-backup，不提前切到 acc1
+	acc2.runtime.Cooldowns = map[string]CooldownState{
+		"m-primary": {Reason: "quota", Until: now.Add(time.Minute)},
+	}
+	lease2, _, err := pool.TryAcquireFor(groupCtx, groupSel)
+	if err != nil || lease2 == nil {
+		t.Fatalf("acquire group 2: lease=%v err=%v", lease2, err)
+	}
+	if lease2.Account().ID != "acc2@gmail.com" || lease2.ModelID() != "m-backup" {
+		t.Fatalf("期望同号顺切 acc2/m-backup，实际 %s/%s", lease2.Account().ID, lease2.ModelID())
+	}
+	_ = lease2.Release()
+
+	// 4. RequireDrive=true 时自动跳过 DriveDenied 的 acc2，切至 DriveGranted 的 acc1
+	acc2.runtime.Cooldowns = nil
+	driveSel := groupSel
+	driveSel.RequireDrive = true
+	lease3, _, err := pool.TryAcquireFor(groupCtx, driveSel)
+	if err != nil || lease3 == nil {
+		t.Fatalf("acquire group RequireDrive: lease=%v err=%v", lease3, err)
+	}
+	if lease3.Account().ID != "acc1@gmail.com" || lease3.ModelID() != "m-primary" {
+		t.Fatalf("期望 RequireDrive 跳过无 Drive 的 acc2 并选 acc1/m-primary，实际 %s/%s", lease3.Account().ID, lease3.ModelID())
+	}
+	_ = lease3.Release()
 }
